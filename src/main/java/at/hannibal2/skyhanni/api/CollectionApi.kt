@@ -35,7 +35,7 @@ object CollectionApi {
      */
     private val collectionInventoryPattern by patternGroup.pattern(
         "collections",
-        ".+ Collections?",
+        ".+ Collections*",
     )
 
     /**
