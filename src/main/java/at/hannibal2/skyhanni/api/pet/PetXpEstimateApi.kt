@@ -1,6 +1,7 @@
 package at.hannibal2.skyhanni.api.pet
 
 import at.hannibal2.skyhanni.api.event.HandleEvent
+import at.hannibal2.skyhanni.config.ConfigUpdaterMigrator.ConfigFixEvent
 import at.hannibal2.skyhanni.data.Perk
 import at.hannibal2.skyhanni.data.PetData
 import at.hannibal2.skyhanni.data.ProfileStorageData
@@ -15,8 +16,8 @@ import at.hannibal2.skyhanni.features.skillprogress.SkillType
 import at.hannibal2.skyhanni.features.skillprogress.SkillUtil.getSkillInfo
 import at.hannibal2.skyhanni.skyhannimodule.SkyHanniModule
 import at.hannibal2.skyhanni.utils.InventoryUtils
+import at.hannibal2.skyhanni.utils.ItemUtils.getCleanLore
 import at.hannibal2.skyhanni.utils.ItemUtils.getInternalNameOrNull
-import at.hannibal2.skyhanni.utils.ItemUtils.getLore
 import at.hannibal2.skyhanni.utils.NeuInternalName
 import at.hannibal2.skyhanni.utils.NeuInternalName.Companion.toInternalName
 import at.hannibal2.skyhanni.utils.NumberUtil.formatDouble
@@ -109,13 +110,8 @@ object PetXpEstimateApi {
 
     @HandleEvent(onlyOnSkyblock = true)
     private fun onAccessoryBagUpdate(event: AccessoryBagUpdateEvent) {
-        val bagGrowth = event.inventoryItems.values
-            .mapNotNull { it.readBeastmasterGrowthOrNull() }
-            .maxOrNull() ?: return
-
-        val petStorage = ProfileStorageData.petProfiles ?: return
-        if (bagGrowth == petStorage.beastmasterPetGrowth) return
-
+        val bagGrowth = event.inventoryItems.values.maxBeastmasterGrowthOrNull() ?: return
+        val petStorage = ProfileStorageData.petProfiles?.takeIf { it.beastmasterPetGrowth != bagGrowth } ?: return
         petStorage.beastmasterPetGrowth = bagGrowth
         beastmasterGrowthCache = null
         PetStorageApi.markDirty()
@@ -139,6 +135,11 @@ object PetXpEstimateApi {
         resetWorldState()
     }
 
+    @HandleEvent
+    fun onConfigFix(event: ConfigFixEvent) {
+        // Todo write config fix that can migrate PetStorageData
+    }
+
     private fun resetWorldState() {
         lastEstimateBySkill.clear()
         lastEstimateTimeByPet.clear()
@@ -146,55 +147,42 @@ object PetXpEstimateApi {
         pendingSpawnAutopetSwap = null
     }
 
-    fun shouldRecordPetMenuRead(uuid: UUID?): Boolean {
-        val lastEstimate = lastEstimateTimeByPet[uuid] ?: return false
-        return lastEstimate.passedSince() <= MENU_READ_MAX_AGE
-    }
+    fun shouldRecordPetMenuRead(uuid: UUID?): Boolean =
+        lastEstimateTimeByPet[uuid]?.let { it.passedSince() <= MENU_READ_MAX_AGE } ?: false
 
     fun recordAutopetSwap(petData: PetData, previousPet: PetData?, trigger: String?) {
-        pendingSpawnAutopetSwap = if (trigger?.contains("spawn", ignoreCase = true) == true) {
+        pendingSpawnAutopetSwap = trigger?.takeIf { it.contains("spawn", ignoreCase = true) }?.let {
             SpawnAutopetContext(petData.uuid, previousPet?.uuid)
-        } else null
+        }
     }
 
     fun resyncFromExactRead(petData: PetData, previousExp: Double?, exactExp: Double?) {
-        val petUuid = petData.uuid ?: return
-        val expDelta = (exactExp ?: return) - (previousExp ?: return)
-        if (expDelta == 0.0) return
-
-        val skill = lastEstimateBySkill.entries
-            .filter { it.value.petUuid == petUuid && it.value.createdAt.passedSince() <= RESYNC_MAX_AGE }
-            .maxByOrNull { it.value.createdAt }
-            ?.key ?: return
+        if (previousExp == null || exactExp == null || exactExp == previousExp) return
+        val skill = petData.uuid?.let(::lastEstimatedSkillOrNull) ?: return
         val sample = skillSamples[skill] ?: return
         val petXpPerSkillXp = estimatePetXp(petData, skill, 1.0)?.takeIf { it > 0.0 } ?: return
-        val skillDelta = expDelta / petXpPerSkillXp
-        if (abs(skillDelta) >= 1.0) return
-
-        val resynced = (sample.preciseTotalXp + skillDelta).coerceIn(sample.totalXp, sample.totalXp + MAX_TOTAL_FRACTION)
-        skillSamples[skill] = sample.copy(preciseTotalXp = resynced)
+        val skillDelta = ((exactExp - previousExp) / petXpPerSkillXp).takeIf { abs(it) < 1.0 } ?: return
+        skillSamples[skill] = sample.resyncedBy(skillDelta)
     }
+
+    private fun lastEstimatedSkillOrNull(petUuid: UUID): SkillType? =
+        lastEstimateBySkill.filterValues { it.petUuid == petUuid && it.createdAt.passedSince() <= RESYNC_MAX_AGE }
+            .maxByOrNull { it.value.createdAt }?.key
 
     private fun readSkillGain(event: SkillExpGainEvent, currentPetUuid: UUID?): SkillGainRead {
         val totalXp = event.totalXp?.takeIf { it > 0.0 }
-        return if (event.source == ACTIONBAR_SKILL_SOURCE) {
-            readActionbarGain(event, totalXp, currentPetUuid)
-        } else readChatGain(event, totalXp, currentPetUuid)
+        return when (event.source) {
+            ACTIONBAR_SKILL_SOURCE -> readActionbarGain(event, totalXp, currentPetUuid)
+            else -> readChatGain(event, totalXp, currentPetUuid)
+        }
     }
 
     private fun readChatGain(event: SkillExpGainEvent, totalXp: Double?, currentPetUuid: UUID?): SkillGainRead {
         val skill = event.skill
-        val expected = skillSamples[skill]?.let { (val totalXp1 = totalXp, val preciseTotalXp) ->
-            SkillProgressSample(totalXp1 + event.gained, preciseTotalXp + event.gained, currentPetUuid)
-        }
-        val inferredTotalXp = listOfNotNull(totalXp, expected?.totalXp).maxOrNull()
-        val sample = when {
-            inferredTotalXp == null -> null
-            expected != null && abs(inferredTotalXp - expected.totalXp) <= VISIBLE_GAIN_EPSILON -> {
-                expected.copy(totalXp = inferredTotalXp)
-            }
-
-            else -> SkillProgressSample(inferredTotalXp, inferredTotalXp + UNKNOWN_TOTAL_FRACTION, currentPetUuid)
+        val expected = skillSamples[skill]?.advancedBy(event.gained, currentPetUuid)
+        val sample = listOfNotNull(totalXp, expected?.totalXp).maxOrNull()?.let { inferredTotalXp ->
+            expected?.takeIf { abs(inferredTotalXp - it.totalXp) <= VISIBLE_GAIN_EPSILON }?.copy(totalXp = inferredTotalXp)
+                ?: SkillProgressSample(inferredTotalXp, inferredTotalXp + UNKNOWN_TOTAL_FRACTION, currentPetUuid)
         }
         if (sample == null) skillSamples.remove(skill) else skillSamples[skill] = sample
         return SkillGainRead(event.gained, currentPetUuid)
@@ -208,9 +196,7 @@ object PetXpEstimateApi {
             return SkillGainRead(event.gained, currentPetUuid)
         }
 
-        val previous = skillSamples[skill] ?: event.previousTotalXp?.takeIf { it < totalXp }?.let {
-            SkillProgressSample(it, it, currentPetUuid)
-        }
+        val previous = skillSamples[skill] ?: event.seedSampleOrNull(totalXp, currentPetUuid)
         if (previous == null || totalXp < previous.totalXp) {
             skillSamples[skill] = SkillProgressSample(totalXp, totalXp + UNKNOWN_TOTAL_FRACTION, currentPetUuid)
             return SkillGainRead(event.gained, currentPetUuid)
@@ -221,37 +207,30 @@ object PetXpEstimateApi {
         }
 
         val displayedGain = totalXp - previous.totalXp
-        val estimatedGain = if (displayedGain.isRoundedVisibleGain(event.gained)) {
-            event.gained
-        } else decomposeDisplayedGain(skill, displayedGain) ?: displayedGain
+        val estimatedGain = event.gained.takeIf { displayedGain.isRoundedVisibleGain(it) }
+            ?: decomposeDisplayedGain(skill, displayedGain) ?: displayedGain
         val preciseTotalXp = (previous.preciseTotalXp + estimatedGain).coerceIn(totalXp, totalXp + MAX_TOTAL_FRACTION)
         skillSamples[skill] = SkillProgressSample(totalXp, preciseTotalXp, currentPetUuid)
 
-        val previousPetUuid = previous.petUuid ?: currentPetUuid
-        val gainedBeforeSwap = consumeSpawnAutopetSwap(skill, previousPetUuid, currentPetUuid)
-        return SkillGainRead(
-            gain = preciseTotalXp - previous.preciseTotalXp,
-            petUuid = if (gainedBeforeSwap) previousPetUuid else currentPetUuid,
-        )
+        val samplePetUuid = previous.petUuid ?: currentPetUuid
+        val gainPetUuid = if (consumeSpawnAutopetSwap(skill, samplePetUuid, currentPetUuid)) samplePetUuid else currentPetUuid
+        return SkillGainRead(preciseTotalXp - previous.preciseTotalXp, gainPetUuid)
     }
+
+    private fun SkillExpGainEvent.seedSampleOrNull(totalXp: Double, petUuid: UUID?): SkillProgressSample? =
+        previousTotalXp?.takeIf { it < totalXp }?.let { SkillProgressSample(it, it, petUuid) }
 
     private fun Double.isRoundedVisibleGain(visibleGain: Double): Boolean =
         visibleGain > 0.0 && abs(this - visibleGain) <= VISIBLE_GAIN_EPSILON
 
-    private fun consumeSpawnAutopetSwap(skill: SkillType, previousPetUuid: UUID?, currentPetUuid: UUID?): Boolean {
-        (val petUuid, val previousPetUuid1 = previousPetUuid, val createdAt) = pendingSpawnAutopetSwap ?: return false
-        if (createdAt.passedSince() > SPAWN_AUTOPET_MAX_AGE) {
-            pendingSpawnAutopetSwap = null
-            return false
-        }
-
-        val swappedPet = previousPetUuid != null && previousPetUuid != currentPetUuid
-        val matchesSwap = petUuid == currentPetUuid &&
-            (previousPetUuid1 == null || previousPetUuid1 == previousPetUuid)
-        if (skill != SkillType.COMBAT || !swappedPet || !matchesSwap) return false
-
-        pendingSpawnAutopetSwap = null
-        return true
+    private fun consumeSpawnAutopetSwap(skill: SkillType, samplePetUuid: UUID?, currentPetUuid: UUID?): Boolean {
+        (val petUuid, val previousPetUuid, val createdAt) = pendingSpawnAutopetSwap ?: return false
+        val expired = createdAt.passedSince() > SPAWN_AUTOPET_MAX_AGE
+        val swappedPet = samplePetUuid != null && samplePetUuid != currentPetUuid
+        val matchesSwap = petUuid == currentPetUuid && (previousPetUuid == null || previousPetUuid == samplePetUuid)
+        val consumed = !expired && skill == SkillType.COMBAT && swappedPet && matchesSwap
+        if (expired || consumed) pendingSpawnAutopetSwap = null
+        return consumed
     }
 
     private fun rememberGainQuantum(skill: SkillType, gained: Double) {
@@ -433,32 +412,34 @@ object PetXpEstimateApi {
     }
 
     private fun battleExperienceGrowth(skill: SkillType): Double =
-        if (skill == SkillType.COMBAT) {
-            AttributeShardsData.getActiveLevelByAbilityName(BATTLE_EXPERIENCE_ATTRIBUTE).toDouble()
-        } else 0.0
+        if (skill == SkillType.COMBAT) AttributeShardsData.getActiveLevelByAbilityName(BATTLE_EXPERIENCE_ATTRIBUTE).toDouble() else 0.0
 
     private fun getBeastmasterGrowth(): Double =
         beastmasterGrowthCache ?: readBeastmasterGrowth().also { beastmasterGrowthCache = it }
 
-    private fun readBeastmasterGrowth(): Double {
-        val inventoryGrowth = InventoryUtils.getItemsInOwnInventory().mapNotNull { it.readBeastmasterGrowthOrNull() }
-        val bagGrowth = ProfileStorageData.petProfiles?.beastmasterPetGrowth
-        return (inventoryGrowth + listOfNotNull(bagGrowth)).maxOrNull() ?: 0.0
-    }
+    private fun readBeastmasterGrowth(): Double = maxOf(
+        InventoryUtils.getItemsInOwnInventory().maxBeastmasterGrowthOrNull() ?: 0.0,
+        ProfileStorageData.petProfiles?.beastmasterPetGrowth ?: 0.0,
+    )
+
+    private fun Collection<SafeItemStack>.maxBeastmasterGrowthOrNull(): Double? =
+        mapNotNull { it.readBeastmasterGrowthOrNull() }.maxOrNull()
 
     private fun SafeItemStack.readBeastmasterGrowthOrNull(): Double? {
-        val internalName = getInternalNameOrNull()?.asString() ?: return null
-        if (!internalName.startsWith(BEASTMASTER_CREST_PREFIX)) return null
-        return beastmasterPetGrowthPattern.firstMatcher(getLore().map { it.removeColor() }) {
-            group("amount").formatDouble()
-        }
+        if (getInternalNameOrNull()?.asString()?.startsWith(BEASTMASTER_CREST_PREFIX) != true) return null
+        return beastmasterPetGrowthPattern.firstMatcher(getCleanLore()) { group("amount").formatDouble() }
     }
 
     private data class SkillProgressSample(
         val totalXp: Double,
         val preciseTotalXp: Double,
         val petUuid: UUID?,
-    )
+    ) {
+        fun advancedBy(gain: Double, petUuid: UUID?) = SkillProgressSample(totalXp + gain, preciseTotalXp + gain, petUuid)
+
+        fun resyncedBy(skillDelta: Double) =
+            copy(preciseTotalXp = (preciseTotalXp + skillDelta).coerceIn(totalXp, totalXp + MAX_TOTAL_FRACTION))
+    }
 
     private data class RecentSkillEstimate(
         val petUuid: UUID,

@@ -42,7 +42,7 @@ data class PetData(
     @Expose val uuid: UUID? = null, // If this data is for a 'real' pet, this is the UUID of it
 ) {
     constructor(petInfo: SkyBlockItemModifierUtils.PetInfo) : this(
-        petInfo.let { "${it.type};${it.tier.neuPetIndex}".toInternalName() },
+        petInfo.let { (val type, val tier) -> "$type;${tier.neuPetIndex}".toInternalName() },
         petInfo.properSkinItem,
         petInfo.getSkinVariantIndex(),
         petInfo.heldItem,
@@ -117,7 +117,7 @@ data class PetData(
     }
 
     private fun String.buildTextureItemStack(): SafeItemStack {
-        val (uuid, texture) = this.split(":")
+        val [uuid, texture] = this.split(":")
         return ItemUtils.createSkull("Pet Skin", uuid, texture)
     }
 
