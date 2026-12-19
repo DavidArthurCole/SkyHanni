@@ -318,12 +318,7 @@ object PetStorageApi {
             heldItemInternalName = petHeldItem,
         )
 
-        PetXpEstimateApi.recordPetDataRead(
-            currentPetData,
-            exact = exactPetExp != null,
-            previousExp = previousExp,
-            appliedExp = exactPetExp,
-        )
+        PetXpEstimateApi.resyncFromExactRead(currentPetData, previousExp, exactPetExp)
         CurrentPetApi.assertFoundCurrentData(currentPetData, CurrentPetApi.PetDataAssertionSource.TAB)
         updatePetWidgetState(maxedWithoutOverflowXp, exactPetExp)
         jsonNeedsSave = true
@@ -560,12 +555,7 @@ object PetStorageApi {
             val previousExp = petStorage.pets.firstOrNull { storedPet -> storedPet.uuid == petData.uuid }?.exp
             petData.uuid?.let(exactPetUuids::add)
             if (petData.uuid == currentPetUuid || PetXpEstimateApi.shouldRecordPetMenuRead(petData.uuid)) {
-                PetXpEstimateApi.recordPetDataRead(
-                    petData,
-                    exact = true,
-                    previousExp = previousExp,
-                    appliedExp = petData.exp,
-                )
+                PetXpEstimateApi.resyncFromExactRead(petData, previousExp, petData.exp)
             }
             if (petData.uuid != null) petStorage.pets.addOrReplace(petData)
         }
@@ -625,12 +615,7 @@ object PetStorageApi {
             ?.let { currentPetData.reconcileDisplayedExp(it) }
         currentPetData.applyKnownData(exp = exactPetExp, skinInternalName = petSkin?.internalName)
 
-        PetXpEstimateApi.recordPetDataRead(
-            currentPetData,
-            exact = exactPetExp != null,
-            previousExp = previousExp,
-            appliedExp = exactPetExp,
-        )
+        PetXpEstimateApi.resyncFromExactRead(currentPetData, previousExp, exactPetExp)
         CurrentPetApi.assertFoundCurrentData(currentPetData, CurrentPetApi.PetDataAssertionSource.MENU)
         jsonNeedsSave = true
         return true
@@ -694,12 +679,7 @@ object PetStorageApi {
             petStorage?.pets?.firstOrNull { it.uuid == uuid }?.exp
         }
         if (currentPetData.uuid != null) petStorage?.pets?.addOrReplace(currentPetData)
-        PetXpEstimateApi.recordPetDataRead(
-            currentPetData,
-            exact = true,
-            previousExp = previousExp,
-            appliedExp = currentPetData.exp,
-        )
+        PetXpEstimateApi.resyncFromExactRead(currentPetData, previousExp, currentPetData.exp)
         CurrentPetApi.assertFoundCurrentData(currentPetData, CurrentPetApi.PetDataAssertionSource.MENU)
         jsonNeedsSave = true
         return true
