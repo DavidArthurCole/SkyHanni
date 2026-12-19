@@ -1,5 +1,6 @@
 package at.hannibal2.skyhanni.test
 
+import at.hannibal2.skyhanni.config.ConfigFileType
 import at.hannibal2.skyhanni.config.ConfigUpdaterMigrator
 import at.hannibal2.skyhanni.config.ConfigUpdaterMigrator.at
 import at.hannibal2.skyhanni.data.model.SkyblockStat
@@ -62,16 +63,11 @@ class SkyblockStatStorageTest {
         val profile = old.at(profilePath.split("."), true) as JsonObject
         profile.add("stats", stats)
 
-        val event = ConfigUpdaterMigrator.ConfigFixEvent(
-            old = old,
-            new = JsonObject(),
-            oldVersion = 141,
-            movesPerformed = 0,
-            dynamicPrefix = mapOf("#profile" to listOf(profilePath)),
-        )
+        val tree = ConfigUpdaterMigrator.MigrationTree(old)
+        val event = ConfigUpdaterMigrator.ConfigFixEvent(oldVersion = 141, trees = mapOf(ConfigFileType.FEATURES to tree))
         SkyblockStat.onConfigFix(event)
 
-        val migrated = checkNotNull(event.new.at("$profilePath.stats".split("."), false) as? JsonObject) {
+        val migrated = checkNotNull(tree.new.at("$profilePath.stats".split("."), false) as? JsonObject) {
             "migration did not move any stats"
         }
         assertEquals(121.0, migrated["hunting_fortune"].asDouble)
@@ -92,16 +88,11 @@ class SkyblockStatStorageTest {
             addProperty("trophy_fish_chance", 5.0)
         })
 
-        val event = ConfigUpdaterMigrator.ConfigFixEvent(
-            old = old,
-            new = JsonObject(),
-            oldVersion = 146,
-            movesPerformed = 0,
-            dynamicPrefix = mapOf("#profile" to listOf(profilePath)),
-        )
+        val tree = ConfigUpdaterMigrator.MigrationTree(old)
+        val event = ConfigUpdaterMigrator.ConfigFixEvent(oldVersion = 146, trees = mapOf(ConfigFileType.FEATURES to tree))
         SkyblockStat.onConfigFix(event)
 
-        val migrated = checkNotNull(event.new.at("$profilePath.stats".split("."), false) as? JsonObject)
+        val migrated = checkNotNull(tree.new.at("$profilePath.stats".split("."), false) as? JsonObject)
         assertEquals(5.0, migrated["trophy_chance"].asDouble)
         assertNull(migrated["trophy_fish_chance"])
     }

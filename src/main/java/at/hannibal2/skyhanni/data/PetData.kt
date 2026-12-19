@@ -1,5 +1,7 @@
 package at.hannibal2.skyhanni.data
 
+import at.hannibal2.skyhanni.config.PlayerKeyedStorage
+import at.hannibal2.skyhanni.config.ProfileKeyedStorage
 import at.hannibal2.skyhanni.data.jsonobjects.repo.neu.AnimatedSkinJson
 import at.hannibal2.skyhanni.utils.ItemUtils
 import at.hannibal2.skyhanni.utils.ItemUtils.getItemRarityOrNull
@@ -20,11 +22,11 @@ import java.util.UUID
 import kotlin.math.roundToInt
 
 data class PetDataStorage(
-    @Expose val players: MutableMap<UUID, PlayerSpecific> = mutableMapOf(),
-) {
+    @Expose override val players: MutableMap<UUID, PlayerSpecific> = mutableMapOf(),
+) : PlayerKeyedStorage<PetDataStorage.PlayerSpecific, PetDataStorage.ProfileSpecific> {
     data class PlayerSpecific(
-        @Expose val profiles: MutableMap<String, ProfileSpecific> = mutableMapOf(),
-    )
+        @Expose override val profiles: MutableMap<String, ProfileSpecific> = mutableMapOf(),
+    ) : ProfileKeyedStorage<ProfileSpecific>
     data class ProfileSpecific(
         @Expose val pets: MutableList<PetData> = mutableListOf(),
         @Expose val expSharePets: MutableList<UUID?> = mutableListOf(),

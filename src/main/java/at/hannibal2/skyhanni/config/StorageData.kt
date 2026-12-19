@@ -6,13 +6,13 @@ import java.util.NavigableMap
 import java.util.TreeMap
 import java.util.UUID
 
-class StorageData {
+class StorageData : PlayerKeyedStorage<StorageData.PlayerSpecific, StorageData.ProfileSpecific> {
     @Expose
-    val players: MutableMap<UUID, PlayerSpecific> = mutableMapOf()
+    override val players: MutableMap<UUID, PlayerSpecific> = mutableMapOf()
 
-    class PlayerSpecific {
+    class PlayerSpecific : ProfileKeyedStorage<ProfileSpecific> {
         @Expose
-        val profiles: MutableMap<String, ProfileSpecific> = mutableMapOf()
+        override val profiles: MutableMap<String, ProfileSpecific> = mutableMapOf()
     }
 
     class ProfileSpecific {

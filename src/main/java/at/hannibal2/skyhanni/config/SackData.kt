@@ -5,13 +5,13 @@ import at.hannibal2.skyhanni.utils.NeuInternalName
 import com.google.gson.annotations.Expose
 import java.util.UUID
 
-class SackData {
+class SackData : PlayerKeyedStorage<SackData.PlayerSpecific, SackData.ProfileSpecific> {
     @Expose
-    val players: MutableMap<UUID, PlayerSpecific> = mutableMapOf()
+    override val players: MutableMap<UUID, PlayerSpecific> = mutableMapOf()
 
-    class PlayerSpecific {
+    class PlayerSpecific : ProfileKeyedStorage<ProfileSpecific> {
         @Expose
-        val profiles: MutableMap<String, ProfileSpecific> = mutableMapOf()
+        override val profiles: MutableMap<String, ProfileSpecific> = mutableMapOf()
     }
 
     class ProfileSpecific {

@@ -2,6 +2,9 @@ package at.hannibal2.skyhanni.data
 
 import at.hannibal2.skyhanni.SkyHanniMod
 import at.hannibal2.skyhanni.api.event.HandleEvent
+import at.hannibal2.skyhanni.config.ConfigFileType
+import at.hannibal2.skyhanni.config.PlayerKeyedStorage
+import at.hannibal2.skyhanni.config.ProfileKeyedStorage
 import at.hannibal2.skyhanni.config.SackData
 import at.hannibal2.skyhanni.config.StorageData
 import at.hannibal2.skyhanni.config.storage.OrderedWaypointsRoutes
@@ -12,7 +15,6 @@ import at.hannibal2.skyhanni.events.ConfigLoadEvent
 import at.hannibal2.skyhanni.events.ProfileDataReadyEvent
 import at.hannibal2.skyhanni.events.ProfileJoinEvent
 import at.hannibal2.skyhanni.events.WidgetUpdateEvent
-import at.hannibal2.skyhanni.events.hypixel.HypixelJoinEvent
 import at.hannibal2.skyhanni.skyhannimodule.SkyHanniModule
 import at.hannibal2.skyhanni.test.command.ErrorManager
 import at.hannibal2.skyhanni.utils.ChatUtils
@@ -21,38 +23,74 @@ import at.hannibal2.skyhanni.utils.HypixelCommands
 import at.hannibal2.skyhanni.utils.PlayerUtils
 import at.hannibal2.skyhanni.utils.SimpleTimeMark
 import at.hannibal2.skyhanni.utils.SkyBlockUtils
+import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 
 @SkyHanniModule
 object ProfileStorageData {
 
-    var playerSpecific: PlayerSpecificStorage? = null
-    var profileSpecific: ProfileSpecificStorage? = null
+    /** The active player and profile entry of one player keyed config file. */
+    private class Scope<Player : ProfileKeyedStorage<Profile>, Profile : Any>(
+        val fileType: ConfigFileType,
+        private val root: () -> PlayerKeyedStorage<Player, Profile>,
+        private val newPlayer: () -> Player,
+        private val newProfile: () -> Profile,
+    ) {
+        var player: Player? = null
+        var profile: Profile? = null
+
+        fun loadPlayer(uuid: UUID) {
+            player = root().players.getOrPut(uuid, newPlayer)
+        }
+
+        fun loadProfile(profileName: String) {
+            profile = player?.profiles?.getOrPut(profileName, newProfile)
+        }
+    }
+
+    private val featureScope = Scope(
+        ConfigFileType.FEATURES,
+        { SkyHanniMod.feature.storage },
+        { PlayerSpecificStorage() },
+        { ProfileSpecificStorage() },
+    )
+    private val sackScope = Scope(
+        ConfigFileType.SACKS,
+        { SkyHanniMod.sackData },
+        { SackData.PlayerSpecific() },
+        { SackData.ProfileSpecific() },
+    )
+    private val storageScope = Scope(
+        ConfigFileType.STORAGE,
+        { SkyHanniMod.storageData },
+        { StorageData.PlayerSpecific() },
+        { StorageData.ProfileSpecific() },
+    )
+    private val petScope = Scope(
+        ConfigFileType.PETS,
+        { SkyHanniMod.petData },
+        { PetDataStorage.PlayerSpecific() },
+        { PetDataStorage.ProfileSpecific() },
+    )
+    private val scopes = listOf(featureScope, sackScope, storageScope, petScope)
+
+    var playerSpecific: PlayerSpecificStorage? by featureScope::player
+    var profileSpecific: ProfileSpecificStorage? by featureScope::profile
+    var sackProfiles: SackData.ProfileSpecific? by sackScope::profile
+    var storageProfiles: StorageData.ProfileSpecific? by storageScope::profile
+    var petProfiles: PetDataStorage.ProfileSpecific? by petScope::profile
+
     var loaded = false
     var repoReady = false
     private var firstLoad = true
     private var noTabListTime = SimpleTimeMark.farPast()
 
-    private var sackPlayers: SackData.PlayerSpecific? = null
-    var sackProfiles: SackData.ProfileSpecific? = null
-
     private var hypixelDataLoaded = false
-
-    private var storagePlayer: StorageData.PlayerSpecific? = null
-    var storageProfiles: StorageData.ProfileSpecific? = null
-
-    private var petPlayers: PetDataStorage.PlayerSpecific? = null
-    var petProfiles: PetDataStorage.ProfileSpecific? = null
 
     var orderedWaypointsRoutes: OrderedWaypointsRoutes? = null
 
     @HandleEvent(priority = HandleEvent.HIGHEST)
-    fun onProfileJoin(event: ProfileJoinEvent) {
-        val playerSpecific = playerSpecific
-        val sackPlayers = sackPlayers
-        val storagePlayer = storagePlayer
-        val petPlayers = petPlayers
-        val orderedWaypointsRoutes = orderedWaypointsRoutes
+    private fun onProfileJoin(event: ProfileJoinEvent) {
         val profileName = event.name
         if (playerSpecific == null) {
             DelayedRun.runDelayed(10.seconds) {
@@ -60,30 +98,11 @@ object ProfileStorageData {
             }
             return
         }
-        if (sackPlayers == null) {
-            ErrorManager.skyHanniError("sackPlayers is null in ProfileJoinEvent!")
-        }
-        if (storagePlayer == null) {
-            ErrorManager.skyHanniError("storagePlayer is null in ProfileJoinEvent!")
-        }
-        if (petPlayers == null) {
-            ErrorManager.skyHanniError("petPlayers is null in ProfileJoinEvent!")
-        }
-        if (orderedWaypointsRoutes == null) {
-            ErrorManager.skyHanniError("orderedWaypointRoutes is null in ProfileJoinEvent!")
-        }
-        loadProfileSpecific(playerSpecific, sackPlayers, storagePlayer, petPlayers, profileName)
-        postConfigLoadEvent()
+        joinProfile(profileName)
     }
 
     private fun workaroundIn10SecondsProfileStorage(profileName: String) {
         println("workaroundIn10SecondsProfileStorage")
-        val playerSpecific = playerSpecific
-        val sackPlayers = sackPlayers
-        val storagePlayer = storagePlayer
-        val petPlayers = petPlayers
-        val orderedWaypointsRoutes = orderedWaypointsRoutes
-
         if (playerSpecific == null) {
             ErrorManager.skyHanniError(
                 "failed to load your profile data delayed ",
@@ -93,31 +112,28 @@ object ProfileStorageData {
                 "sidebarLinesFormatted" to ScoreboardData.sidebarLinesFormatted,
             )
         }
-        if (sackPlayers == null) {
-            ErrorManager.skyHanniError("sackPlayers is null in ProfileJoinEvent!")
-        }
-        if (storagePlayer == null) {
-            ErrorManager.skyHanniError("storagePlayer is null in ProfileJoinEvent!")
-        }
-        if (petPlayers == null) {
-            ErrorManager.skyHanniError("petPlayers is null in ProfileJoinEvent!")
+        joinProfile(profileName)
+    }
+
+    private fun joinProfile(profileName: String) {
+        scopes.firstOrNull { it.player == null }?.let {
+            ErrorManager.skyHanniError("${it.fileType.fileName} player storage is null in ProfileJoinEvent!")
         }
         if (orderedWaypointsRoutes == null) {
             ErrorManager.skyHanniError("orderedWaypointRoutes is null in ProfileJoinEvent!")
         }
-
-        loadProfileSpecific(playerSpecific, sackPlayers, storagePlayer, petPlayers, profileName)
+        loadProfileSpecific(profileName)
         postConfigLoadEvent()
     }
 
     @HandleEvent
-    fun onWidgetUpdate(event: WidgetUpdateEvent) {
+    private fun onWidgetUpdate(event: WidgetUpdateEvent) {
         if (!event.isWidget(TabWidget.PROFILE)) return
         noTabListTime = if (event.isClear()) SimpleTimeMark.now() else SimpleTimeMark.farPast()
     }
 
     @HandleEvent(onlyOnSkyblock = true)
-    fun onSecondPassed() {
+    private fun onSecondPassed() {
         if (noTabListTime.isFarPast() || noTabListTime.passedSince() < 10.seconds) return
 
         playerSpecific?.let {
@@ -156,36 +172,24 @@ object ProfileStorageData {
         firstLoad = false
     }
 
-    private fun loadProfileSpecific(
-        playerSpecific: PlayerSpecificStorage,
-        sackProfile: SackData.PlayerSpecific,
-        storagePlayer: StorageData.PlayerSpecific,
-        petPlayer: PetDataStorage.PlayerSpecific,
-        profileName: String,
-    ) {
+    private fun loadProfileSpecific(profileName: String) {
         noTabListTime = SimpleTimeMark.farPast()
-        profileSpecific = playerSpecific.profiles.getOrPut(profileName) { ProfileSpecificStorage() }
-        sackProfiles = sackProfile.profiles.getOrPut(profileName) { SackData.ProfileSpecific() }
-        storageProfiles = storagePlayer.profiles.getOrPut(profileName) { StorageData.ProfileSpecific() }
-        petProfiles = petPlayer.profiles.getOrPut(profileName) { PetDataStorage.ProfileSpecific() }
+        scopes.forEach { it.loadProfile(profileName) }
         loaded = true
         postConfigLoadEvent()
         if (repoReady) ProfileDataReadyEvent().post()
     }
 
     @HandleEvent
-    fun onHypixelJoin(event: HypixelJoinEvent) {
+    private fun onHypixelApiJoin() {
         val playerUuid = PlayerUtils.getRawUuid()
-        playerSpecific = SkyHanniMod.feature.storage.players.getOrPut(playerUuid) { PlayerSpecificStorage() }
-        sackPlayers = SkyHanniMod.sackData.players.getOrPut(playerUuid) { SackData.PlayerSpecific() }
-        storagePlayer = SkyHanniMod.storageData.players.getOrPut(playerUuid) { StorageData.PlayerSpecific() }
-        petPlayers = SkyHanniMod.petData.players.getOrPut(playerUuid) { PetDataStorage.PlayerSpecific() }
+        scopes.forEach { it.loadPlayer(playerUuid) }
         orderedWaypointsRoutes = SkyHanniMod.orderedWaypointsRoutesData
         postConfigLoadEvent()
     }
 
     @HandleEvent
-    fun onWorldChange() {
+    private fun onWorldChange() {
         hypixelDataLoaded = false
     }
 

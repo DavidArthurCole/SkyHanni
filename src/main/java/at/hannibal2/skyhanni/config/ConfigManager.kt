@@ -44,6 +44,7 @@ import java.io.IOException
 import java.lang.reflect.Field
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.reflect.KMutableProperty0
 import kotlin.time.Duration.Companion.days
@@ -74,11 +75,18 @@ class ConfigManager {
         }
         SkyHanniMod.configDir.mkdirs()
 
+        val lenientGson = BaseGsonBuilder.lenientGson().create()
+        val loaded = ConfigFileType.entries.mapNotNull { type -> readTree(type, lenientGson)?.let { type to it } }.toMap()
+        val trees = ConfigFileType.entries.associateWith { loaded[it] ?: JsonObject() }
+        val migrated = if (ConfigFileType.FEATURES in loaded) ConfigUpdaterMigrator.fixConfig(trees) else emptySet()
 
         for (fileType in ConfigFileType.entries) {
-            val clazzInstance = fileType.clazz.getDeclaredConstructor().newInstance()
-            setConfigHolder(fileType, firstLoadFile(fileType.file, fileType, clazzInstance))
+            val defaultValue = fileType.clazz.getDeclaredConstructor().newInstance()
+            val hasData = fileType in loaded || fileType in migrated
+            val value = if (hasData) parseTree(fileType, trees.getValue(fileType), defaultValue, lenientGson) else defaultValue
+            setConfigHolder(fileType, value)
         }
+        migrated.forEach { saveConfig(it, "config-migration") }
 
         recreateConfig()
 
@@ -142,60 +150,64 @@ class ConfigManager {
         }
     }
 
-    private fun firstLoadFile(file: File?, fileType: ConfigFileType, defaultValue: Any): Any {
+    private fun readTree(fileType: ConfigFileType, gson: Gson): JsonObject? {
+        val file = fileType.file
+        logger.log("Trying to load ${fileType.fileName} from $file")
+        if (!file.exists()) return null
+        return try {
+            gson.fromJson(StringFileHandler(file).load(), JsonObject::class.java)
+        } catch (e: Exception) {
+            backupBrokenFile(fileType, e)
+            null
+        }
+    }
+
+    private fun parseTree(fileType: ConfigFileType, tree: JsonObject, defaultValue: Any, gson: Gson): Any {
         val fileName = fileType.fileName
-        logger.log("Trying to load $fileName from $file")
-        var output: Any? = defaultValue
-
-        if (file!!.exists()) {
-            try {
-                val text = StringFileHandler(file).load()
-                val lenientGson = BaseGsonBuilder.lenientGson().create()
-                logger.log("load-$fileName-now")
-
-                output = if (fileType == ConfigFileType.FEATURES) {
-                    val jsonObject = lenientGson.fromJson(text, JsonObject::class.java)
-                    val newJsonObject = ConfigUpdaterMigrator.fixConfig(jsonObject)
-                    fillMissingFromDefaults(defaultValue, newJsonObject, lenientGson)
-                    val run = { lenientGson.fromJson(newJsonObject, defaultValue.javaClass) }
-                    if (PlatformUtils.isDevEnvironment) {
-                        try {
-                            run()
-                        } catch (e: Throwable) {
-                            logger.logError("Failed to read $fileName from $file", e)
-                            PlatformUtils.shutdownMinecraft(
-                                "Config is corrupt inside development environment. " +
-                                    "Maybe you forgot to implement a config migration, or the migration failed. " +
-                                    "Cause: ${e.message}",
-                            )
-                        }
-                    } else {
-                        run()
-                    }
-                } else {
-                    lenientGson.fromJson(text, defaultValue.javaClass)
-                }
-
-                logger.log("Loaded $fileName from file")
-            } catch (e: Exception) {
-                val backupFile = file.resolveSibling("$fileName-${SimpleTimeMark.now().toMillis()}-backup.json")
-                logger.logError(
-                    "Exception while reading $file. Will load blank $fileName and save backup to $backupFile",
-                    e,
-                )
-                try {
-                    file.copyTo(backupFile)
-                } catch (e: Exception) {
-                    logger.logError("Could not create backup for $fileName file", e)
-                }
+        logger.log("load-$fileName-now")
+        val output: Any? = try {
+            if (fileType == ConfigFileType.FEATURES) {
+                parseFeatures(tree, defaultValue, gson)
+            } else {
+                gson.fromJson(tree, defaultValue.javaClass)
             }
+        } catch (e: Exception) {
+            backupBrokenFile(fileType, e)
+            null
         }
-        if (output == null) {
-            logger.log("Setting $fileName to be blank as it was null. It will be saved once something is written to it")
-            output = defaultValue
+        if (output != null) {
+            logger.log("Loaded $fileName from file")
+            return output
         }
+        logger.log("Setting $fileName to be blank as it was null. It will be saved once something is written to it")
+        return defaultValue
+    }
 
-        return output
+    private fun parseFeatures(tree: JsonObject, defaultValue: Any, gson: Gson): Any? {
+        fillMissingFromDefaults(defaultValue, tree, gson)
+        if (!PlatformUtils.isDevEnvironment) return gson.fromJson(tree, defaultValue.javaClass)
+        return try {
+            gson.fromJson(tree, defaultValue.javaClass)
+        } catch (e: Throwable) {
+            logger.logError("Failed to read ${ConfigFileType.FEATURES.fileName} from ${ConfigFileType.FEATURES.file}", e)
+            PlatformUtils.shutdownMinecraft(
+                "Config is corrupt inside development environment. " +
+                    "Maybe you forgot to implement a config migration, or the migration failed. " +
+                    "Cause: ${e.message}",
+            )
+        }
+    }
+
+    private fun backupBrokenFile(fileType: ConfigFileType, cause: Exception) {
+        val file = fileType.file
+        val fileName = fileType.fileName
+        val backupFile = file.resolveSibling("$fileName-${SimpleTimeMark.now().toMillis()}-backup.json")
+        logger.logError("Exception while reading $file. Will load blank $fileName and save backup to $backupFile", cause)
+        try {
+            file.copyTo(backupFile)
+        } catch (e: Exception) {
+            logger.logError("Could not create backup for $fileName file", e)
+        }
     }
 
     private fun fillMissingFromDefaults(defaults: Any, json: JsonObject, gson: Gson) {
@@ -299,15 +311,30 @@ private fun getBackupFile(file: File): File {
     return File(directory, "$year-$month-$day-${SkyHanniMod.VERSION}-$fileName.json")
 }
 
-enum class ConfigFileType(val fileName: String, val clazz: Class<*>, val property: KMutableProperty0<*>) {
-    FEATURES("config", SkyHanniConfig::class.java, SkyHanniMod::feature),
-    SACKS("sacks", SackData::class.java, SkyHanniMod::sackData),
+/** Storage root keyed by player UUID. Every player entry is keyed by profile name. */
+interface PlayerKeyedStorage<Player : ProfileKeyedStorage<Profile>, Profile : Any> {
+    val players: MutableMap<UUID, Player>
+}
+
+/** Storage of one player, keyed by profile name. */
+interface ProfileKeyedStorage<Profile : Any> {
+    val profiles: MutableMap<String, Profile>
+}
+
+enum class ConfigFileType(
+    val fileName: String,
+    val clazz: Class<*>,
+    val property: KMutableProperty0<*>,
+    playersPath: String? = null,
+) {
+    FEATURES("config", SkyHanniConfig::class.java, SkyHanniMod::feature, playersPath = "storage.players"),
+    SACKS("sacks", SackData::class.java, SkyHanniMod::sackData, playersPath = "players"),
     FRIENDS("friends", FriendsJson::class.java, SkyHanniMod::friendsData),
     KNOWN_FEATURES("known_features", KnownFeaturesJson::class.java, SkyHanniMod::knownFeaturesData),
     JACOB_CONTESTS("jacob_contests", JacobContestsJson::class.java, SkyHanniMod::jacobContestsData),
     VISUAL_WORDS("visual_words", VisualWordsJson::class.java, SkyHanniMod::visualWordsData),
-    PETS("pets", PetDataStorage::class.java, SkyHanniMod::petData),
-    STORAGE("storage", StorageData::class.java, SkyHanniMod::storageData),
+    PETS("pets", PetDataStorage::class.java, SkyHanniMod::petData, playersPath = "players"),
+    STORAGE("storage", StorageData::class.java, SkyHanniMod::storageData, playersPath = "players"),
     ROUTES("routes", OrderedWaypointsRoutes::class.java, SkyHanniMod::orderedWaypointsRoutesData),
     CUSTOM_TODOS("custom_todos", CustomTodosStorage::class.java, SkyHanniMod::customTodos),
     SEA_CREATURES("sea_creature_settings", SpecificSeaCreatureStorage::class.java, SkyHanniMod::seaCreatureStorage),
@@ -317,6 +344,12 @@ enum class ConfigFileType(val fileName: String, val clazz: Class<*>, val propert
 
     val file: File by lazy { SkyHanniMod.configDir.resolve("$fileName.json") }
     val backupFile get() = getBackupFile(file)
+
+    val pathAliases: Map<String, String> = playersPath?.let {
+        mapOf("#player" to "$it.*", "#profile" to "$it.*.profiles.*")
+    }.orEmpty()
+
+    operator fun get(path: String) = ConfigUpdaterMigrator.ConfigPath(this, path)
 }
 
 class BlockingMoulConfigProcessor : MoulConfigProcessor<SkyHanniConfig>(SkyHanniMod.feature) {

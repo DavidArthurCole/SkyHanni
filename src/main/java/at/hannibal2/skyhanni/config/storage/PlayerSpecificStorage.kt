@@ -1,5 +1,6 @@
 package at.hannibal2.skyhanni.config.storage
 
+import at.hannibal2.skyhanni.config.ProfileKeyedStorage
 import at.hannibal2.skyhanni.features.bingo.card.goals.BingoGoal
 import at.hannibal2.skyhanni.features.chat.CurrentChatDisplay
 import at.hannibal2.skyhanni.features.combat.damageindicator.BossType
@@ -14,18 +15,15 @@ import com.google.gson.annotations.Expose
 import java.time.LocalDate
 import kotlin.time.Duration
 
-class PlayerSpecificStorage {
+class PlayerSpecificStorage : ProfileKeyedStorage<ProfileSpecificStorage> {
     @Expose
-    val profiles: MutableMap<String, ProfileSpecificStorage> = mutableMapOf() // profile name
+    override val profiles: MutableMap<String, ProfileSpecificStorage> = mutableMapOf() // profile name
 
     @Expose
     var multipleProfiles: Boolean = false
 
     @Expose
     var useRomanNumerals: Boolean = true
-
-    @Expose
-    var gardenCommunityUpgrade: Int = -1
 
     @Expose
     var fameRank: String = "New Player"

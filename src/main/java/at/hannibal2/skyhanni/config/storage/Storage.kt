@@ -1,12 +1,13 @@
 package at.hannibal2.skyhanni.config.storage
 
+import at.hannibal2.skyhanni.config.PlayerKeyedStorage
 import at.hannibal2.skyhanni.config.core.config.Position
 import at.hannibal2.skyhanni.features.misc.reminders.Reminder
 import at.hannibal2.skyhanni.utils.tracker.SkyHanniTracker
 import com.google.gson.annotations.Expose
 import java.util.UUID
 
-class Storage {
+class Storage : PlayerKeyedStorage<PlayerSpecificStorage, ProfileSpecificStorage> {
     @Expose
     var hasPlayedBefore: Boolean = false
 
@@ -23,7 +24,7 @@ class Storage {
     val trackerDisplayModes: MutableMap<String, SkyHanniTracker.DisplayMode> = mutableMapOf()
 
     @Expose
-    val players: MutableMap<UUID, PlayerSpecificStorage> = mutableMapOf()
+    override val players: MutableMap<UUID, PlayerSpecificStorage> = mutableMapOf()
 
     @Expose
     val blacklistedUsers: MutableList<String> = mutableListOf()
