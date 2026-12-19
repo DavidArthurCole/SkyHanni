@@ -212,9 +212,9 @@ private class PreviewCircularContainerRenderable(
 private class PetDisplayCircularContainerRenderable(
     private val root: Renderable,
     backgroundColor: ChromaColour,
-    filledPercentage: Double = 100.0,
-    unfilledColor: ChromaColour = Color.LIGHT_GRAY.toChromaColor(255),
-    private val padding: Int = 2,
+    filledPercentage: Double,
+    unfilledColor: ChromaColour,
+    private val padding: Int,
 ) : CircularRenderable(
     backgroundColor,
     radius = (max(root.width, root.height) / 2) + padding,

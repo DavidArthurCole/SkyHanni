@@ -94,9 +94,7 @@ object PetExpTooltip {
 
         index = toolTip.indexOfFirst { it.string.contains("Progress to Level") }
         if (index != -1) {
-
-            val offset = 3
-            return index + offset
+            return index + 3
         }
 
         return null

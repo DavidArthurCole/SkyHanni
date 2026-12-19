@@ -43,7 +43,7 @@ object GeorgeHelper {
      */
     private val neededPetPattern by patternGroup.pattern(
         "needed-pet.loreline",
-        "(?i) *(?<fullThing>(?<tierColorCodes>§.)*(?<tier>(?:un)?common|rare|epic|legendary|mythic) (?<pet>[\\S ]+))",
+        "(?i) *(?:§.)*(?<tier>(?:un)?common|rare|epic|legendary|mythic) (?<pet>[\\S ]+)",
     )
 
     /**
@@ -131,8 +131,8 @@ object GeorgeHelper {
     }.minByOrNull { it.second } ?: (originalRarity to -1.0)
 
     private data class PetInfo(
-        var petPrice: Double,
-        var renderableInfo: HorizontalContainerRenderable,
+        val petPrice: Double,
+        val renderableInfo: HorizontalContainerRenderable,
     )
 
     @HandleEvent(onlyOnIsland = IslandType.HUB)

@@ -19,7 +19,7 @@ internal object PetStoragePatterns {
      */
     val mainPetMenuNamePattern by patternGroup.pattern(
         "menu.gui.name",
-        "(?:\\(\\d+\\/\\d+\\) )?Pets(?:: \"(?<search>.*)\")?(?: \\(\\d+\\/\\d+\\))? ?",
+        "(?:\\(\\d+\\/\\d+\\) )?Pets(?:: \".*\")?(?: \\(\\d+\\/\\d+\\))? ?",
     )
 
     /**
@@ -132,7 +132,6 @@ internal object PetStoragePatterns {
     /**
      * REGEX-TEST: Your pet is now holding Burnt Texts.
      * REGEX-TEST: Your pet is now holding Combat Exp Boost.
-     * REGEX-TEST: Your pet is now holding Burnt Texts.
      */
     val petItemHeldMessagePattern by patternGroup.pattern(
         "chat.helditem",

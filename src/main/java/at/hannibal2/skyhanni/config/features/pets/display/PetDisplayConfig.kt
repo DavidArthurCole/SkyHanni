@@ -64,7 +64,7 @@ class PetDisplayConfig : Config() {
         @ConfigOption(name = "Exp-Share Pets Visuals", desc = "")
         @Accordion
         @ConfigOrder(20)
-        val expSharePets: ExpSharePetDisplayConfig = ExpSharePetDisplayConfig(scalar = 0.6f)
+        val expSharePets: ExpSharePetDisplayConfig = ExpSharePetDisplayConfig()
     }
 
     class EquippedPetVisualConfig : VisualPetDisplayConfig()

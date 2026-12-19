@@ -246,7 +246,7 @@ object PetStorageApi {
         }
 
     private fun SafeItemStack.toClickedPetDataOrNull(): PetData? =
-        getPetInfo()?.let(::PetData) ?: toVisiblePetDataOrNull()
+        toExactPetDataOrNull() ?: toVisiblePetDataOrNull()
 
     private fun SafeItemStack.toExactPetDataOrNull(): PetData? =
         getPetInfo()?.let(::PetData)
@@ -689,7 +689,7 @@ object PetStorageApi {
     }
 
     private fun SafeItemStack.readExactSelectedPetData(): Boolean {
-        val currentPetData = getPetInfo()?.let(::PetData) ?: return false
+        val currentPetData = toExactPetDataOrNull() ?: return false
         val previousExp = currentPetData.uuid?.let { uuid ->
             petStorage?.pets?.firstOrNull { it.uuid == uuid }?.exp
         }

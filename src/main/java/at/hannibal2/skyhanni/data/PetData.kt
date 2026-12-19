@@ -28,7 +28,7 @@ data class PetDataStorage(
     data class ProfileSpecific(
         @Expose val pets: MutableList<PetData> = mutableListOf(),
         @Expose val expSharePets: MutableList<UUID?> = mutableListOf(),
-        @Expose var beastmasterPetXpMultiplier: Double? = null,
+        @Expose var beastmasterPetGrowth: Double? = null,
     )
 }
 

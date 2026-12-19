@@ -60,12 +60,6 @@ private typealias ETextCenter = TextPetDisplayConfig.EquippedPetTextConfig.Cente
 private typealias EXPSharePlace = ExpSharePetOrganizationConfig.ExpShareLocationOption
 private typealias EXPShareGO = ExpSharePetOrganizationConfig.GroupOrientation
 
-internal fun PetDisplayConfig.requiresExactCurrentPetXp(): Boolean {
-    val enabledTexts = text.equippedPet.enabledTexts.get()
-    return TextPetDisplayConfig.TextElement.OVERFLOW_XP in enabledTexts ||
-        TextPetDisplayConfig.TextElement.TOTAL_XP in enabledTexts
-}
-
 @SkyHanniModule
 object CurrentPetDisplay {
 
