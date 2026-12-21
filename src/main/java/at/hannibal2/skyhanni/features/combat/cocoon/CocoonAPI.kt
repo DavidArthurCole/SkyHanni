@@ -7,9 +7,9 @@ import at.hannibal2.skyhanni.data.mob.MobData.skyblockMobs
 import at.hannibal2.skyhanni.events.chat.SkyHanniChatEvent
 import at.hannibal2.skyhanni.events.combat.CocoonSpawnEvent
 import at.hannibal2.skyhanni.events.combat.HypixelCocoonChatMessageEvent
-import at.hannibal2.skyhanni.events.entity.generic.EntityLeaveWorldEvent
-import at.hannibal2.skyhanni.events.entity.generic.EntityMoveEvent
-import at.hannibal2.skyhanni.events.entity.update.EntityEquipmentUpdateEvent
+import at.hannibal2.skyhanni.events.entity.EntityEquipmentUpdateEvent
+import at.hannibal2.skyhanni.events.entity.EntityLeaveWorldEvent
+import at.hannibal2.skyhanni.events.entity.EntityMoveEvent
 import at.hannibal2.skyhanni.events.skyblock.SkyblockEquipmentDataUpdateEvent
 import at.hannibal2.skyhanni.features.fishing.LivingSeaCreatureData
 import at.hannibal2.skyhanni.features.fishing.SeaCreatureDetectionApi.seaCreature

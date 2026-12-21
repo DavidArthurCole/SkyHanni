@@ -1,6 +1,6 @@
 package at.hannibal2.skyhanni.events.entity.transparency
 
-import at.hannibal2.skyhanni.events.entity.generic.SkyHanniLivingEntityEvent
+import at.hannibal2.skyhanni.events.entity.SkyHanniLivingEntityEvent
 import at.hannibal2.skyhanni.skyhannimodule.PrimaryFunction
 import net.minecraft.world.entity.LivingEntity
 

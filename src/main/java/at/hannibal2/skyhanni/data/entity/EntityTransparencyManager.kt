@@ -1,7 +1,7 @@
 package at.hannibal2.skyhanni.data.entity
 
 import at.hannibal2.skyhanni.api.event.HandleEvent
-import at.hannibal2.skyhanni.events.entity.EntityRenderCheckEvent
+import at.hannibal2.skyhanni.events.entity.render.EntityRenderCheckEvent
 import at.hannibal2.skyhanni.events.entity.transparency.EntityTransparencyFeatureActiveEvent
 import at.hannibal2.skyhanni.events.entity.transparency.EntityTransparencyTickEvent
 import at.hannibal2.skyhanni.skyhannimodule.SkyHanniModule

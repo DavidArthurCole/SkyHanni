@@ -1,6 +1,6 @@
-package at.hannibal2.skyhanni.events.entity
+package at.hannibal2.skyhanni.events.entity.render
 
-import at.hannibal2.skyhanni.events.entity.generic.SkyHanniEntityEvent
+import at.hannibal2.skyhanni.events.entity.SkyHanniEntityEvent
 import net.minecraft.world.entity.Entity
 
 /**

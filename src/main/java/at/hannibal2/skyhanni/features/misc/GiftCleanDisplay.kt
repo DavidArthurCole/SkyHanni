@@ -2,7 +2,7 @@ package at.hannibal2.skyhanni.features.misc
 
 import at.hannibal2.skyhanni.SkyHanniMod
 import at.hannibal2.skyhanni.api.event.HandleEvent
-import at.hannibal2.skyhanni.events.entity.EntityNameTagRenderEvent
+import at.hannibal2.skyhanni.events.entity.render.EntityNameTagRenderEvent
 import at.hannibal2.skyhanni.skyhannimodule.SkyHanniModule
 import net.minecraft.network.chat.Component
 import net.minecraft.world.entity.decoration.ArmorStand
