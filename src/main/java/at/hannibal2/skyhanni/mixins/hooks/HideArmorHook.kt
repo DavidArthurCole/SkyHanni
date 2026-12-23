@@ -8,5 +8,9 @@ fun shouldHideArmor(): Boolean = getEntity()?.let {
     it is Player && HideArmor.shouldHideArmor(it)
 } ?: false
 
+// This is bad, it should cause a build failure,
+// and thus, a cache fallback.
+val broken: Int = "x"
+
 fun shouldHideSlot(slot: EquipmentSlot) = shouldHideArmor() && !(HideArmor.config.onlyHelmet && slot != EquipmentSlot.HEAD)
 
