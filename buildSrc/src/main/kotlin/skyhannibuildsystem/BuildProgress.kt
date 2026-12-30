@@ -1,8 +1,12 @@
 package skyhannibuildsystem
 
+import jdk.jfr.Configuration
+import jdk.jfr.Recording
 import jdk.jfr.consumer.RecordedEvent
 import jdk.jfr.consumer.RecordingStream
+import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.logging.Logger
 import org.gradle.api.logging.Logging
 import org.gradle.api.model.ObjectFactory
@@ -22,8 +26,10 @@ import skyhannibuildsystem.progress.KotlinProgressOptions
 import skyhannibuildsystem.progress.LoomHook
 import skyhannibuildsystem.progress.PhaseTimer
 import skyhannibuildsystem.progress.ProgressReport
+import skyhannibuildsystem.progress.RecordingReport
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import javax.inject.Inject
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.milliseconds
@@ -122,14 +128,62 @@ private class LoomRecording : AutoCloseable {
     }
 }
 
+private class GradleRecording(directory: File) : AutoCloseable {
+
+    private val logger = Logging.getLogger(GradleRecording::class.java)
+    private val recording = Recording(Configuration.getConfiguration("profile"))
+    private val file = directory.resolve("gradle-${System.currentTimeMillis()}.jfr")
+
+    fun start() = apply {
+        file.parentFile.mkdirs()
+        LoomHook.entries.forEach { recording.enable(it.id) }
+        recording.destination = file.toPath()
+        recording.start()
+    }
+
+    override fun close() {
+        recording.stop()
+        recording.close()
+        RecordingReport(file.toPath()).lines().forEach { logger.lifecycle(it) }
+    }
+}
+
+private class TaskTimings : AutoCloseable {
+
+    private val logger = Logging.getLogger(TaskTimings::class.java)
+    private val events = ConcurrentLinkedQueue<TaskFinishEvent>()
+
+    fun add(event: TaskFinishEvent) {
+        events.add(event)
+    }
+
+    override fun close() {
+        if (events.isEmpty()) return
+        val firstStart = events.minOf { it.result.startTime }
+        val lastEnd = events.maxOf { it.result.endTime }
+        report("tasks", lastEnd - firstStart)
+        events.map { it.descriptor.taskPath to it.result.endTime - it.result.startTime }
+            .filter { (_, millis) -> millis > 0 }
+            .sortedByDescending { (_, millis) -> millis }
+            .forEach { (path, millis) -> report(path, millis) }
+    }
+
+    private fun report(name: String, millis: Long) {
+        logger.lifecycle("$name  ${millis.milliseconds.toString(DurationUnit.SECONDS, decimals = 3)}")
+    }
+}
+
 interface BuildProgressParameters : BuildServiceParameters {
     val logTimings: Property<Boolean>
+    val recordingDirectory: DirectoryProperty
 }
 
 abstract class BuildProgressService : BuildService<BuildProgressParameters>, OperationCompletionListener, AutoCloseable {
 
     private val watchers = ConcurrentHashMap<String, BuildProgressWatcher>()
     private val loomRecording = if (parameters.logTimings.get()) LoomRecording().start() else null
+    private val taskTimings = if (parameters.logTimings.get()) TaskTimings() else null
+    private val gradleRecording = parameters.recordingDirectory.orNull?.let { GradleRecording(it.asFile).start() }
 
     fun start(taskPath: String, watcher: BuildProgressWatcher) {
         watchers.put(taskPath, watcher.start())?.close()
@@ -140,12 +194,16 @@ abstract class BuildProgressService : BuildService<BuildProgressParameters>, Ope
     }
 
     override fun onFinish(event: FinishEvent) {
-        (event as? TaskFinishEvent)?.descriptor?.taskPath?.let(::finish)
+        if (event !is TaskFinishEvent) return
+        finish(event.descriptor.taskPath)
+        taskTimings?.add(event)
     }
 
     override fun close() {
         watchers.keys.toList().forEach(::finish)
         loomRecording?.close()
+        taskTimings?.close()
+        gradleRecording?.close()
     }
 }
 
@@ -159,7 +217,20 @@ object BuildProgress {
     const val KOTLIN_REPORT_FILE_OPTION = KotlinProgressOptions.REPORT_FILE_OPTION
     const val DETEKT_REPORT_FILE_NAME = "detekt.txt"
     const val DETEKT_FILE_PROPERTY = "detekt.progressFile"
-    const val TIMING_PROPERTY = "build.progress.log"
+    private const val TIMING_PROPERTY = "build.progress.log"
+
+    fun logsTimings(project: Project) = System.getenv("CI") != null || isRequested(project)
+
+    fun register(project: Project): Provider<BuildProgressService> {
+        val service = project.gradle.sharedServices.registerIfAbsent("buildProgress", BuildProgressService::class.java) {
+            parameters.logTimings.set(logsTimings(project))
+            if (isRequested(project)) parameters.recordingDirectory.set(project.rootProject.file(DIRECTORY))
+        }
+        if (logsTimings(project)) service.get()
+        return service
+    }
+
+    private fun isRequested(project: Project) = project.providers.gradleProperty(TIMING_PROPERTY).orNull == "true"
 
     fun watch(
         task: Task,

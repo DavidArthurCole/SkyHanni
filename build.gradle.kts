@@ -13,7 +13,6 @@ import org.jetbrains.kotlin.gradle.plugin.CompilerPluginConfig
 import org.jetbrains.kotlin.gradle.plugin.InternalSubpluginOption
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 import skyhannibuildsystem.BuildProgress
-import skyhannibuildsystem.BuildProgressService
 import skyhannibuildsystem.ChangelogVerification
 import skyhannibuildsystem.JavacProgressArgument
 import skyhannibuildsystem.DownloadBackupRepo
@@ -80,11 +79,8 @@ val shadowOnly = configurations.create("shadowOnly")
 
 val buildSrcJar = files(rootProject.layout.projectDirectory.file("buildSrc/build/libs/buildSrc.jar"))
 
-val buildProgressTimings = System.getenv("CI") != null || findProperty(BuildProgress.TIMING_PROPERTY) == "true"
-val buildProgressService = gradle.sharedServices.registerIfAbsent("buildProgress", BuildProgressService::class.java) {
-    parameters.logTimings = buildProgressTimings
-}
-if (buildProgressTimings) buildProgressService.get()
+val buildProgressTimings = BuildProgress.logsTimings(project)
+val buildProgressService = BuildProgress.register(project)
 serviceOf<BuildEventsListenerRegistry>().onTaskCompletion(buildProgressService)
 val buildProgressDirectory = layout.projectDirectory.dir(BuildProgress.DIRECTORY).asFile
 val kspProcessorCount = rootProject.layout.projectDirectory
@@ -471,7 +467,7 @@ tasks.jar {
     archiveClassifier.set("nodeps")
     destinationDirectory.set(layout.buildDirectory.dir("badjars"))
     // Tests still run this task. This drops Loom's ManifestModificationAction and NestJarsAction, which rewrite the finished jar
-    actions = actions.take(1)
+    if (!buildProgressTimings || System.getenv("CI") != null) actions = actions.take(1)
 }
 
 tasks.assemble.get().setDependsOn(listOf(tasks.shadowJar))

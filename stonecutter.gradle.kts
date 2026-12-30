@@ -1,4 +1,5 @@
 import at.hannibal2.skyhanni.skyhannimodule.VirtualEnumWriter
+import skyhannibuildsystem.BuildProgress
 
 plugins {
     alias(libs.plugins.loom) apply false
@@ -7,6 +8,8 @@ plugins {
     alias(libs.plugins.detekt) apply false
     id("dev.kikugie.stonecutter")
 }
+
+BuildProgress.register(project)
 
 val projectVersion = providers.fileContents(layout.projectDirectory.file("buildSrc/PROJECT_VERSION")).asText.map(String::trim)
 
