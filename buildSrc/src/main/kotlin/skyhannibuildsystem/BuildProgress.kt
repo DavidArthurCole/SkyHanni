@@ -1,8 +1,12 @@
 package skyhannibuildsystem
 
+import jdk.jfr.consumer.RecordedEvent
+import jdk.jfr.consumer.RecordingStream
 import org.gradle.api.Task
 import org.gradle.api.logging.Logger
+import org.gradle.api.logging.Logging
 import org.gradle.api.model.ObjectFactory
+import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
@@ -15,6 +19,7 @@ import org.gradle.tooling.events.OperationCompletionListener
 import org.gradle.tooling.events.task.TaskFinishEvent
 import skyhannibuildsystem.progress.JavacProgressPlugin
 import skyhannibuildsystem.progress.KotlinProgressOptions
+import skyhannibuildsystem.progress.LoomHook
 import skyhannibuildsystem.progress.PhaseTimer
 import skyhannibuildsystem.progress.ProgressReport
 import java.io.File
@@ -22,6 +27,8 @@ import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.DurationUnit
+import kotlin.time.toKotlinDuration
 
 interface ProgressLoggerFactoryAccessor {
     @get:Inject
@@ -88,9 +95,41 @@ class BuildProgressWatcher(
     }
 }
 
-abstract class BuildProgressService : BuildService<BuildServiceParameters.None>, OperationCompletionListener, AutoCloseable {
+private class LoomRecording : AutoCloseable {
+
+    private val logger = Logging.getLogger(LoomRecording::class.java)
+    private val stream = RecordingStream()
+
+    fun start() = apply {
+        LoomHook.entries.forEach {
+            stream.enable(it.id)
+            stream.onEvent(it.id, ::report)
+        }
+        stream.startAsync()
+    }
+
+    override fun close() {
+        stream.stop()
+        stream.close()
+    }
+
+    private fun report(event: RecordedEvent) {
+        val source = event.getString(if (event.hasField("task")) "task" else "project")
+        val details = listOf("processor", "jar").filter(event::hasField).map { event.getString(it) }
+        val duration = event.duration.toKotlinDuration().toString(DurationUnit.SECONDS, decimals = 3)
+        val words = listOf(event.eventType.label) + details + duration
+        logger.lifecycle("$source  ${words.joinToString(" ")}")
+    }
+}
+
+interface BuildProgressParameters : BuildServiceParameters {
+    val logTimings: Property<Boolean>
+}
+
+abstract class BuildProgressService : BuildService<BuildProgressParameters>, OperationCompletionListener, AutoCloseable {
 
     private val watchers = ConcurrentHashMap<String, BuildProgressWatcher>()
+    private val loomRecording = if (parameters.logTimings.get()) LoomRecording().start() else null
 
     fun start(taskPath: String, watcher: BuildProgressWatcher) {
         watchers.put(taskPath, watcher.start())?.close()
@@ -104,7 +143,10 @@ abstract class BuildProgressService : BuildService<BuildServiceParameters.None>,
         (event as? TaskFinishEvent)?.descriptor?.taskPath?.let(::finish)
     }
 
-    override fun close() = watchers.keys.toList().forEach(::finish)
+    override fun close() {
+        watchers.keys.toList().forEach(::finish)
+        loomRecording?.close()
+    }
 }
 
 class JavacProgressArgument(@get:Internal val reportFile: File) : CommandLineArgumentProvider {

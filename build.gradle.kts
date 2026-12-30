@@ -81,10 +81,13 @@ val shadowOnly = configurations.create("shadowOnly")
 
 val buildSrcJar = files(rootProject.layout.projectDirectory.file("buildSrc/build/libs/buildSrc.jar"))
 
-val buildProgressService = gradle.sharedServices.registerIfAbsent("buildProgress", BuildProgressService::class.java) {}
+val buildProgressTimings = System.getenv("CI") != null || findProperty(BuildProgress.TIMING_PROPERTY) == "true"
+val buildProgressService = gradle.sharedServices.registerIfAbsent("buildProgress", BuildProgressService::class.java) {
+    parameters.logTimings = buildProgressTimings
+}
+if (buildProgressTimings) buildProgressService.get()
 serviceOf<BuildEventsListenerRegistry>().onTaskCompletion(buildProgressService)
 val buildProgressDirectory = layout.projectDirectory.dir(BuildProgress.DIRECTORY).asFile
-val buildProgressTimings = System.getenv("CI") != null || findProperty(BuildProgress.TIMING_PROPERTY) == "true"
 val kspProcessorCount = rootProject.layout.projectDirectory
     .file("buildSrc/src/main/resources/META-INF/services/com.google.devtools.ksp.processing.SymbolProcessorProvider")
     .asFile.readLines().count(String::isNotBlank)

@@ -26,3 +26,11 @@ enum class KspHook(override val id: String) : ProgressHook {
     PROCESS("SymbolProcessor.process"),
     FINISH("SymbolProcessor.finish"),
 }
+
+enum class LoomHook(override val id: String) : ProgressHook {
+    PROVIDE("net.fabricmc.loom.ProvideMinecraft"),
+    SCAN("net.fabricmc.loom.ScanModDependencies"),
+    PROCESS("net.fabricmc.loom.ProcessMinecraftJar"),
+    MANIFEST("net.fabricmc.loom.ModifyManifest"),
+    NEST("net.fabricmc.loom.NestJars"),
+}
