@@ -70,4 +70,4 @@ jobs:
                     GITHUB_REPOSITORY: ${{ github.repository }}
                     PR_NUMBER: ${{ steps.pr.outputs.number }}
                     MODE: partially_approved
-                run: kotlinc -script .github/scripts/pr_review.main.kts
+                run: kotlinc -Xname-based-destructuring=complete -script .github/scripts/pr_review.main.kts

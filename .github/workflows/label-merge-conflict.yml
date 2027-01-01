@@ -48,4 +48,4 @@ jobs:
                     GITHUB_REPOSITORY: ${{ github.repository }}
                     PR_NUMBER: ${{ github.event.pull_request.number }}
                     MODE: merge_conflict
-                run: kotlinc -script .github/scripts/pr_review.main.kts
+                run: kotlinc -Xname-based-destructuring=complete -script .github/scripts/pr_review.main.kts

@@ -14,6 +14,8 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
+import java.io.File
 import java.io.IOException
 import java.net.URI
 import java.net.URLEncoder
@@ -21,6 +23,7 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
+import java.nio.file.Path
 import java.time.Instant
 import kotlin.io.path.Path
 import kotlin.io.path.div
@@ -142,14 +145,17 @@ val dependencyStateResolved = "resolved"
 val warningIcon = "⚠\uFE0F"
 
 val maxDirectFindings = 15
+val maxBuildErrors = 5
 val maxErrorContinuations = 5
 val maxOverloadCandidates = 3
 val maxLogChars = 10_000
 
 // Its candidate block is separated by a blank line and starts at column 0, out of reach for continuations.
 val overloadErrorMarker = "None of the following candidates is applicable:"
+val werrorMarker = "warnings found and -Werror specified"
+val gradleFailureMarker = "FAILURE: Build failed with an exception"
 
-
+val pageSize = 100
 val maxRequestAttempts = 3
 val retryDelayMillis = 2_000L
 val retryStatusCodes = setOf(502, 503, 504)
@@ -159,14 +165,19 @@ val retryStatusCodes = setOf(502, 503, 504)
 // list: a gateway timeout that the server applied anyway would post the same comment twice on retry.
 val idempotentPostEndpoints = listOf("labels", "statuses")
 
-val repo: String = System.getenv("GITHUB_REPOSITORY") ?: error("GITHUB_REPOSITORY not set")
-val token: String = System.getenv("GH_TOKEN") ?: error("GH_TOKEN not set")
-val mode: String = System.getenv("MODE") ?: error("MODE not set")
+val repo: String = requireEnv("GITHUB_REPOSITORY")
+val currentOwner = repo.substringBefore("/")
+val currentRepoName = repo.substringAfter("/")
+val token: String = requireEnv("GH_TOKEN")
+val mode: String = requireEnv("MODE")
+val workspace: String = System.getenv("GITHUB_WORKSPACE") ?: ""
 
 val httpClient: HttpClient = HttpClient.newHttpClient()
 val gson = Gson()
 
 var errorCommentPosted = false
+
+fun requireEnv(name: String): String = System.getenv(name) ?: error("$name not set")
 
 fun error(message: String, commentError: Boolean = true, fix: String = defaultErrorFix): Nothing {
     System.err.println(message)
@@ -217,17 +228,31 @@ fun Int.requireSuccess(message: String, commentError: Boolean = true) {
     if (isHttpError) error(message, commentError)
 }
 
+fun Int.withPlural(word: String): String = "$this $word${if (this == 1) "" else "s"}"
+
+fun JsonObject.primitive(name: String): JsonPrimitive? = get(name) as? JsonPrimitive
+fun JsonObject.string(name: String): String? = primitive(name)?.asString
+fun JsonObject.obj(name: String): JsonObject? = get(name) as? JsonObject
+fun JsonObject.array(name: String): JsonArray? = get(name) as? JsonArray
+fun JsonObject.objects(name: String): List<JsonObject> = array(name).objects()
+fun JsonArray?.objects(): List<JsonObject> = this?.filterIsInstance<JsonObject>().orEmpty()
+
+fun JsonObject.headSha(): String? = obj("head")?.string("sha")
+fun JsonArray?.labelNames(): Set<String> = objects().mapNotNullTo(mutableSetOf()) { it.string("name") }
+
 data class Finding(val path: String, val line: Int, val ruleId: String, val message: String)
 
 // [sourceLine] keeps the raw line: a typo is only visible in what the author wrote, not in the resolved link.
 data class Dependency(val owner: String, val repoName: String, val pullNumber: Int, val sourceLine: String) {
     val link: String = "https://github.com/$owner/$repoName/pull/$pullNumber"
+
+    fun isOwnPr(number: Int): Boolean = owner == currentOwner && repoName == currentRepoName && pullNumber == number
 }
 
 enum class DependencyState {
     OPEN,
     CLOSED,
-    UNRESOLVED
+    UNRESOLVED,
 }
 
 // Split during parsing, not derived afterward: a line on the SkyHanni-REPO is valid and deliberately produces no
@@ -262,17 +287,18 @@ val failedDependencyChecks = mutableListOf<String>()
 fun dependencyError(message: String, fix: String = defaultErrorFix): Nothing =
     throw DependencyCheckException(message, fix)
 
-fun sendGhRequest(request: HttpRequest): Pair<Int, JsonElement> {
+data class GhResponse(val status: Int, val body: JsonElement)
+
+fun sendGhRequest(request: HttpRequest): GhResponse {
     val response = httpClient.send(request, HttpResponse.BodyHandlers.ofString())
     val body = runCatching { JsonParser.parseString(response.body()) }.getOrDefault(JsonNull.INSTANCE)
-    return response.statusCode() to body
+    return GhResponse(response.statusCode(), body)
 }
 
 fun buildGhRequest(method: String, path: String, payload: Any?): HttpRequest {
-    val bodyPublisher = if (payload != null)
-        HttpRequest.BodyPublishers.ofString(gson.toJson(payload))
-    else
-        HttpRequest.BodyPublishers.noBody()
+    val bodyPublisher =
+        if (payload == null) HttpRequest.BodyPublishers.noBody()
+        else HttpRequest.BodyPublishers.ofString(gson.toJson(payload))
 
     return HttpRequest.newBuilder()
         .uri(URI.create("https://api.github.com$path"))
@@ -301,7 +327,7 @@ fun isRetryable(method: String, path: String): Boolean {
     return segments.any { it in idempotentPostEndpoints }
 }
 
-fun ghRequest(method: String, path: String, payload: Any? = null): Pair<Int, JsonElement> {
+fun ghRequest(method: String, path: String, payload: Any? = null): GhResponse {
     val request = buildGhRequest(method, path, payload)
     if (!isRetryable(method, path)) return sendGhRequest(request)
 
@@ -310,9 +336,9 @@ fun ghRequest(method: String, path: String, payload: Any? = null): Pair<Int, Jso
     repeat(maxRequestAttempts - 1) { index ->
         val attempt = index + 1
         val reason = try {
-            val result = sendGhRequest(request)
-            if (result.first !in retryStatusCodes) return result
-            "HTTP ${result.first}"
+            val response = sendGhRequest(request)
+            if (response.status !in retryStatusCodes) return response
+            "HTTP ${response.status}"
         } catch (e: IOException) {
             e.toString()
         }
@@ -322,26 +348,50 @@ fun ghRequest(method: String, path: String, payload: Any? = null): Pair<Int, Jso
     return sendGhRequest(request)
 }
 
+fun ghRepoGet(path: String): GhResponse = ghRequest("GET", "/repos/$repo$path")
 
-fun ghRepoGet(path: String): Pair<Int, JsonElement> = ghRequest("GET", "/repos/$repo$path")
-
-fun postComment(prNumber: String, body: String): Int {
-    val [status, _] = ghRequest("POST", "/repos/$repo/issues/$prNumber/comments", mapOf("body" to body))
-    return status
+// [onFailure] must not return: continuing would hand out the pages read so far as if they were the whole listing.
+fun fetchPages(path: String, what: String, onFailure: (String) -> Nothing): Sequence<JsonObject> = sequence {
+    val separator = if ('?' in path) '&' else '?'
+    var page = 1
+    do {
+        val [status, body] = ghRepoGet("$path${separator}per_page=$pageSize&page=$page")
+        if (status.isHttpError) onFailure("Error: could not fetch $what (HTTP $status)")
+        val array = body as? JsonArray ?: onFailure("Error: unexpected response format for $what")
+        yieldAll(array.objects())
+        page++
+    } while (array.size() == pageSize)
 }
+
+// Ends the run on a failed page, a partial listing would read as complete.
+fun fetchAllPages(path: String, what: String): List<JsonObject> =
+    fetchPages(path, what) { error(it, commentError = false) }.toList()
+
+fun fetchPullRequest(prNumber: String, onFailure: (String) -> Nothing = { error(it) }): JsonObject {
+    val [status, body] = ghRepoGet("/pulls/$prNumber")
+    if (status.isHttpError) onFailure("Error: could not fetch PR #$prNumber (HTTP $status)")
+    return body as? JsonObject ?: onFailure("Error: unexpected response format for PR #$prNumber")
+}
+
+fun postComment(prNumber: String, body: String): Int =
+    ghRequest("POST", "/repos/$repo/issues/$prNumber/comments", mapOf("body" to body)).status
 
 fun postPrComment(prNumber: String, body: String, commentError: Boolean = true, errorMessage: (Int) -> String) {
     val status = postComment(prNumber, body)
     status.requireSuccess(errorMessage(status), commentError)
 }
 
+fun String.encodeForPath(): String = URLEncoder.encode(this, StandardCharsets.UTF_8).replace("+", "%20")
+
+fun addLabel(prNumber: String, label: String): Int =
+    ghRequest("POST", "/repos/$repo/issues/$prNumber/labels", mapOf("labels" to listOf(label))).status
+
 fun setLabel(prNumber: String, label: String, hasFindings: Boolean) {
     if (hasFindings) {
-        val [status, _] = ghRequest("POST", "/repos/$repo/issues/$prNumber/labels", mapOf("labels" to listOf(label)))
+        val status = addLabel(prNumber, label)
         if (status.isHttpError) System.err.println("Warning: could not add $label label (HTTP $status)")
     } else {
-        val encoded = URLEncoder.encode(label, StandardCharsets.UTF_8).replace("+", "%20")
-        val [status, _] = ghRequest("DELETE", "/repos/$repo/issues/$prNumber/labels/$encoded")
+        val status = ghRequest("DELETE", "/repos/$repo/issues/$prNumber/labels/${label.encodeForPath()}").status
         if (status.isHttpError && status != 404) System.err.println("Warning: could not remove $label label (HTTP $status)")
     }
 }
@@ -356,33 +406,29 @@ fun setCommitStatus(
     description: String,
     onFailure: (Int) -> Unit,
 ) {
-    val payload = mutableMapOf<String, Any>(
-        "state" to if (blocking) "failure" else "success",
-        "context" to context,
-        "description" to description,
-    )
-    val runId = System.getenv("GITHUB_RUN_ID")
-    if (runId != null) payload["target_url"] = "https://github.com/$repo/actions/runs/$runId"
+    val payload = buildMap {
+        put("state", if (blocking) "failure" else "success")
+        put("context", context)
+        put("description", description)
+        System.getenv("GITHUB_RUN_ID")?.let { put("target_url", "https://github.com/$repo/actions/runs/$it") }
+    }
 
-    val [status, _] = ghRequest("POST", "/repos/$repo/statuses/$headSha", payload)
+    val status = ghRequest("POST", "/repos/$repo/statuses/$headSha", payload).status
     if (status.isHttpError) onFailure(status)
 }
 
 fun getPrLabels(prNumber: String): Set<String> {
     val [status, body] = ghRepoGet("/issues/$prNumber/labels")
-    if (status.isHttpError) return emptySet()
-    val array = body as? JsonArray ?: return emptySet()
-    return array.mapNotNull { element ->
-        (element as? JsonObject)?.get("name")?.takeIf { it.isJsonPrimitive }?.asString
-    }.toSet()
+    return if (status.isHttpError) emptySet() else (body as? JsonArray).labelNames()
 }
 
-fun normalizePath(uri: String, workspace: String): String {
+fun normalizePath(uri: String): String {
     val path = runCatching { URI.create(uri).path }.getOrNull() ?: uri.removePrefix("file://")
-    if (workspace.isNotEmpty() && path.startsWith(workspace)) return path.removePrefix(workspace).trimStart('/')
-    val repoName = repo.substringAfter("/")
-    if (repoName.isNotEmpty() && "$repoName/" in path) return path.substringAfter("$repoName/")
-    return path
+    return when {
+        workspace.isNotEmpty() && path.startsWith(workspace) -> path.removePrefix(workspace).trimStart('/')
+        currentRepoName.isNotEmpty() -> path.substringAfter("$currentRepoName/")
+        else -> path
+    }
 }
 
 fun sanitize(text: String, maxLen: Int = 300): String = text
@@ -405,13 +451,12 @@ fun StringBuilder.appendWarningTitle(title: String) {
 }
 
 fun buildDetektBody(findings: List<Finding>): String = buildString {
-    appendWarningTitle("Detekt found ${findings.size} ${if (findings.size == 1) "issue" else "issues"}")
-    appendLine("")
-    val direct = findings.take(maxDirectFindings)
+    appendWarningTitle("Detekt found ${findings.size.withPlural("issue")}")
+    appendLine()
+    appendCompact(findings.take(maxDirectFindings))
     val overflow = findings.drop(maxDirectFindings)
-    appendCompact(direct)
     if (overflow.isNotEmpty()) {
-        appendLine("\n<details><summary>${overflow.size} more ${if (overflow.size == 1) "issue" else "issues"}</summary>\n")
+        appendLine("\n<details><summary>${overflow.size.withPlural("more issue")}</summary>\n")
         appendCompact(overflow)
         appendLine("\n</details>")
     }
@@ -421,28 +466,18 @@ fun buildDetektBody(findings: List<Finding>): String = buildString {
 }
 
 fun StringBuilder.appendCompact(findings: List<Finding>) = findings.forEach { [path, line, _, message] ->
-    val fileName = path.substringAfterLast('/')
+    val fileName = sanitizeCodeSpan(path.substringAfterLast('/'))
     // The message renders outside the code span, so it keeps the full Markdown escaping.
-    val message = sanitize(message)
-    val className = sanitizeCodeSpan(fileName)
-    val line = line
-    appendLine("- ```$className:$line```: $message")
+    appendLine("- ```$fileName:$line```: ${sanitize(message)}")
 }
 
-fun StringBuilder.appendFull(findings: List<Finding>) {
-    for (finding in findings) {
-        val fileName = finding.path.substringAfterLast('/')
-        val ruleId = sanitizeCodeSpan(finding.ruleId)
-        val message = sanitizeCodeSpan(finding.message)
-        val className = sanitizeCodeSpan(fileName)
-        val line = finding.line
-        val path = sanitizeCodeSpan(finding.path)
-        appendLine("- ```$className:$line```")
-        appendLine("  message: `$message`")
-        appendLine("  rule: `$ruleId`")
-        appendLine("  path: `$path`")
-        appendLine()
-    }
+fun StringBuilder.appendFull(findings: List<Finding>) = findings.forEach { [path, line, ruleId, message] ->
+    val fileName = sanitizeCodeSpan(path.substringAfterLast('/'))
+    appendLine("- ```$fileName:$line```")
+    appendLine("  message: `${sanitizeCodeSpan(message)}`")
+    appendLine("  rule: `${sanitizeCodeSpan(ruleId)}`")
+    appendLine("  path: `${sanitizeCodeSpan(path)}`")
+    appendLine()
 }
 
 data class PrComment(val id: Long, val body: String)
@@ -450,25 +485,12 @@ data class PrComment(val id: Long, val body: String)
 data class StateComment(val comment: PrComment, val state: String)
 
 // Iterates every comment of a pull request in ascending comment id, which is the order the API documents.
-// [action] returns false to stop early.
-//
-// [onFailure] must not return: continuing would hand out the pages read so far as if they were the whole listing.
-fun forEachComment(prNumber: String, onFailure: (String) -> Nothing = { error(it) }, action: (PrComment) -> Boolean) {
-    var page = 1
-    while (true) {
-        val [status, body] = ghRepoGet("/issues/$prNumber/comments?per_page=100&page=$page")
-        if (status.isHttpError) onFailure("Error: could not fetch PR comments (HTTP $status)")
-        val array = body as? JsonArray ?: onFailure("Error: unexpected response format for PR comments")
-        for (element in array) {
-            val obj = element as? JsonObject ?: continue
-            val id = obj.get("id")?.takeIf { it.isJsonPrimitive }?.asLong ?: continue
-            val commentBody = obj.get("body")?.takeIf { it.isJsonPrimitive }?.asString ?: continue
-            if (!action(PrComment(id, commentBody))) return
-        }
-        if (array.size() < 100) return
-        page++
+fun commentSequence(prNumber: String, onFailure: (String) -> Nothing = { error(it) }): Sequence<PrComment> =
+    fetchPages("/issues/$prNumber/comments", "PR comments", onFailure).mapNotNull { comment ->
+        val id = comment.primitive("id")?.asLong ?: return@mapNotNull null
+        val body = comment.string("body") ?: return@mapNotNull null
+        PrComment(id, body)
     }
-}
 
 // Whole line instead of substring. Substring matching happens to be safe for the marker strings in use, but a
 // newly added marker id that is a prefix of another one would break it silently.
@@ -477,17 +499,10 @@ fun String.hasMarkerLine(marker: String): Boolean = lineSequence().any { it.trim
 // One pagination run per pull request instead of one per lookup, so a mode looking up once per configured
 // entry does not silently multiply its requests when a second entry is added.
 fun fetchComments(prNumber: String, onFailure: (String) -> Nothing = { error(it) }): List<PrComment> =
-    buildList { forEachComment(prNumber, onFailure) { comment -> add(comment); true } }
+    commentSequence(prNumber, onFailure).toList()
 
-fun CommentType.findExisting(prNumber: String): PrComment? {
-    var found: PrComment? = null
-    forEachComment(prNumber) { comment ->
-        val matches = comment.body.hasMarkerLine(marker)
-        if (matches) found = comment
-        !matches
-    }
-    return found
-}
+fun CommentType.findExisting(prNumber: String): PrComment? =
+    commentSequence(prNumber).firstOrNull { it.body.hasMarkerLine(marker) }
 
 // Every comment still carrying an active state marker, oldest first, so the last one is the current
 // announcement. More than one is a leftover from a race or from a collapse that only warned.
@@ -506,7 +521,6 @@ fun CommentType.post(prNumber: String, body: String, errorMessage: (Int) -> Stri
 fun CommentType.postState(prNumber: String, state: String, body: String, errorMessage: (Int) -> String) {
     postPrComment(prNumber, "${stateMarker(state)}\n$body", errorMessage = errorMessage)
 }
-
 
 // A collapsed comment loses its active marker, including the state variant. Only the stale marker remains, so
 // it can never be mistaken for the current announcement.
@@ -544,8 +558,7 @@ fun CommentType.markAsStale(
         appendLine("</details>")
     }
 
-    val [status, _] = ghRequest("PATCH", "/repos/$repo/issues/comments/${comment.id}", mapOf("body" to staleBody))
-
+    val status = ghRequest("PATCH", "/repos/$repo/issues/comments/${comment.id}", mapOf("body" to staleBody)).status
     if (status.isHttpError) onFailure("Error: could not mark comment as stale (HTTP $status)")
 }
 
@@ -565,83 +578,69 @@ fun readBuildLog(artifactDirPath: String?): String? {
     }.getOrNull()
 }
 
+val String.isErrorLine: Boolean get() = trimStart().startsWith("e: ")
+val String.isWarningLine: Boolean get() = trimStart().startsWith("w: ")
+val String.isJavaErrorLine: Boolean get() = ": error:" in this && ".java:" in this
+val String.isIndented: Boolean get() = this != trimStart()
+
+fun String.removeSeverity(): String = trim().removePrefix("e: ").removePrefix("w: ")
+
 fun parseOneLiner(logContent: String): String? {
-    val workspace = System.getenv("GITHUB_WORKSPACE")
     val lines = logContent.lines()
-    val line = lines.firstOrNull { it.trimStart().startsWith("e: ") && "warnings found and -Werror specified" !in it }
-        ?: lines.firstOrNull { it.trimStart().startsWith("e: ") }
+    val line = lines.firstOrNull { it.isErrorLine && werrorMarker !in it }
+        ?: lines.firstOrNull { it.isErrorLine }
         ?: lines.firstOrNull { "Received status code" in it }
         ?: lines.firstOrNull { it.trimStart().startsWith("> Could not resolve ") }
-        ?: lines.firstOrNull { ": error:" in it && ".java:" in it }
-        ?: lines.firstOrNull { it.contains("> Task :") && it.trimEnd().endsWith("FAILED") }
-    if (line == null || workspace.isNullOrEmpty()) return line
-    return line.replace("file://$workspace/", "")
+        ?: lines.firstOrNull { it.isJavaErrorLine }
+        ?: lines.firstOrNull { "> Task :" in it && it.trimEnd().endsWith("FAILED") }
+    return if (workspace.isEmpty()) line else line?.replace("file://$workspace/", "")
 }
+
+fun String.truncateLog(): String = if (length > maxLogChars) take(maxLogChars) + "\n\n... (truncated)" else this
 
 fun parseStackTrace(logContent: String): String {
-    val startIndex = logContent.indexOf("FAILURE: Build failed with an exception")
-    val failureBlock = if (startIndex >= 0) logContent.substring(startIndex) else logContent
-    val compilerLines = if (startIndex >= 0) {
-        logContent.substring(0, startIndex).lines()
-            .filter {
-                (it.trimStart().startsWith("e: ") || it.trimStart().startsWith("w: ")) && "warnings found and -Werror specified" !in
-                    it
-            }
-            .joinToString("\n")
-    } else ""
-    val raw = if (compilerLines.isNotEmpty()) "$compilerLines\n\n$failureBlock" else failureBlock
-    return if (raw.length > maxLogChars) raw.take(maxLogChars) + "\n\n... (truncated)" else raw
+    val startIndex = logContent.indexOf(gradleFailureMarker)
+    if (startIndex < 0) return logContent.truncateLog()
+
+    val failureBlock = logContent.substring(startIndex)
+    val compilerLines = logContent.substring(0, startIndex).lines()
+        .filter { (it.isErrorLine || it.isWarningLine) && werrorMarker !in it }
+    if (compilerLines.isEmpty()) return failureBlock.truncateLog()
+    return "${compilerLines.joinToString("\n")}\n\n$failureBlock".truncateLog()
 }
 
-fun parseAllErrors(logContent: String): List<String> =
-    logContent.lines()
-        .filter {
-            (it.trimStart().startsWith("e: ") || (": error:" in it && ".java:" in it)) &&
-                "warnings found and -Werror specified" !in it
-        }
-        .map { it.trim() }
-        .distinct()
+fun parseAllErrors(logContent: String): List<String> = logContent.lines()
+    .filter { (it.isErrorLine || it.isJavaErrorLine) && werrorMarker !in it }
+    .map { it.trim() }
+    .distinct()
 
 fun parseErrorContinuations(logContent: String, errorLine: String): List<String> {
     val lines = logContent.lines()
-    val idx = lines.indexOf(errorLine)
-    if (idx < 0) return emptyList()
-    val result = mutableListOf<String>()
-    var i = idx + 1
-    while (i < lines.size && result.size < maxErrorContinuations) {
-        val next = lines[i]
+    val index = lines.indexOf(errorLine)
+    if (index < 0) return emptyList()
+    return lines.drop(index + 1)
         // Only indented lines belong to the error above, everything else starts at column 0.
-        if (next.isBlank() || next == next.trimStart()) break
+        .takeWhile { it.isNotBlank() && it.isIndented }
         // Indented, but its own diagnosis.
-        if (next.trimStart().startsWith("e: ") || next.trimStart().startsWith("w: ")) break
-        result.add(next.trim())
-        i++
-    }
-    return result
+        .takeWhile { !it.isErrorLine && !it.isWarningLine }
+        .take(maxErrorContinuations)
+        .map { it.trim() }
 }
 
 // Signatures only, the indented details below each one add length but no information.
 fun parseOverloadCandidates(logContent: String, errorLine: String): List<String> {
     if (!errorLine.trimEnd().endsWith(overloadErrorMarker)) return emptyList()
     val lines = logContent.lines()
-    val idx = lines.indexOfFirst { it.trim() == errorLine }
-    if (idx < 0) return emptyList()
-    val result = mutableListOf<String>()
-    for (line in lines.drop(idx + 1)) {
-        val trimmed = line.trimStart()
-        if (trimmed.startsWith("e: ") || trimmed.startsWith("w: ")) break
-        if (line.startsWith("FAILURE")) break
-        if (line != trimmed || "fun " !in line) continue
-        result.add(line.trim())
-    }
-    return result
+    val index = lines.indexOfFirst { it.trim() == errorLine }
+    if (index < 0) return emptyList()
+    return lines.drop(index + 1)
+        .takeWhile { !it.isErrorLine && !it.isWarningLine && !it.startsWith("FAILURE") }
+        .filter { !it.isIndented && "fun " in it }
+        .map { it.trim() }
 }
 
-fun isStonecutterOneLiner(oneLiner: String): Boolean {
-    if (!oneLiner.startsWith("e: ")) return false
-    val path = oneLiner.removePrefix("e: ").substringBefore(" ")
-    return "stonecutter" in path
-}
+fun isStonecutterOneLiner(oneLiner: String): Boolean =
+    oneLiner.startsWith("e: ") && "stonecutter" in oneLiner.removePrefix("e: ").substringBefore(" ")
 
 fun normalizeOneLiner(oneLiner: String): String {
     if (!oneLiner.startsWith("e: ")) return oneLiner
@@ -651,114 +650,98 @@ fun normalizeOneLiner(oneLiner: String): String {
     return if (message.isEmpty()) "e: $fileAndPosition" else "e: $fileAndPosition $message"
 }
 
-fun filterStonecutterDuplicates(versions: List<Pair<String, String?>>): List<Pair<String, String?>> {
-    val nonEmpty = versions.filter { !it.second.isNullOrBlank() }
-    if (nonEmpty.size != 2) return versions
-    val oneLiners = nonEmpty.map { parseOneLiner(it.second!!) }
-    if (oneLiners.any { it == null }) return versions
-    val (ol1, ol2) = oneLiners.requireNoNulls()
-    if (normalizeOneLiner(ol1) != normalizeOneLiner(ol2)) return versions
+data class VersionLog(val versions: List<String>, val log: String)
+
+fun filterStonecutterDuplicates(versionLogs: List<VersionLog>): List<VersionLog> {
+    if (versionLogs.size != 2) return versionLogs
+    val [first, second] = versionLogs
+    val firstLine = parseOneLiner(first.log) ?: return versionLogs
+    val secondLine = parseOneLiner(second.log) ?: return versionLogs
+    if (normalizeOneLiner(firstLine) != normalizeOneLiner(secondLine)) return versionLogs
     // Both versions fail with the same error.
     // Prefer the non-Stonecutter version; if neither is Stonecutter, keep the first.
-    val keepIndex = if (isStonecutterOneLiner(ol1) && !isStonecutterOneLiner(ol2)) 1 else 0
-    val keep = nonEmpty[keepIndex]
-    val combinedLabel = "${nonEmpty[0].first} and ${nonEmpty[1].first}"
-    return listOf(combinedLabel to keep.second)
+    val kept = if (isStonecutterOneLiner(firstLine) && !isStonecutterOneLiner(secondLine)) second else first
+    return listOf(VersionLog(first.versions + second.versions, kept.log))
 }
 
 fun fetchJobs(runId: String): List<JsonObject> {
     val [status, body] = ghRepoGet("/actions/runs/$runId/jobs?per_page=100")
-    if (status.isHttpError) return emptyList()
-    val jobs = (body as? JsonObject)?.get("jobs") as? JsonArray ?: return emptyList()
-    return jobs.mapNotNull { it as? JsonObject }
+    return if (status.isHttpError) emptyList() else (body as? JsonObject)?.objects("jobs").orEmpty()
 }
 
-fun getJobIdsByVersion(runId: String, versionLabels: List<String>): Map<String, Long> {
+fun getJobIdsByVersion(runId: String, versions: List<String>): Map<String, Long> {
     val jobs = fetchJobs(runId)
-    val result = mutableMapOf<String, Long>()
-    for (label in versionLabels) {
-        val job = jobs.find { it.get("name")?.asString?.contains(label) == true } ?: continue
-        val jobId = job.get("id")?.asLong ?: continue
-        result[label] = jobId
+    return buildMap {
+        for (version in versions) {
+            val job = jobs.find { version in it.string("name").orEmpty() } ?: continue
+            put(version, job.primitive("id")?.asLong ?: continue)
+        }
     }
-    return result
 }
 
 fun onlyDetektFailed(runId: String): Boolean {
-    val failedJobs = fetchJobs(runId).filter { job ->
-        job.get("conclusion")?.takeIf { it.isJsonPrimitive }?.asString == "failure"
-    }
-    return failedJobs.isNotEmpty() && failedJobs.all { it.get("name")?.asString == detektJobName }
+    val failedJobs = fetchJobs(runId).filter { it.string("conclusion") == "failure" }
+    return failedJobs.isNotEmpty() && failedJobs.all { it.string("name") == detektJobName }
 }
 
-fun buildBuildFailureBody(versions: List<Pair<String, String?>>): String = buildString {
-    val workflowRunId = System.getenv("WORKFLOW_RUN_ID") ?: error("WORKFLOW_RUN_ID not set")
-    val headSha = System.getenv("HEAD_SHA") ?: error("HEAD_SHA not set")
-    val allVersionParts = versions.flatMap { [v, _] -> v.split(" and ").map { it.trim() } }.distinct()
-    val jobIds = getJobIdsByVersion(workflowRunId, allVersionParts)
-    for ([version, logContent] in versions) {
-        if (logContent.isNullOrBlank()) continue
-        appendWarningTitle("Build failed: $version")
-        val workspace = System.getenv("GITHUB_WORKSPACE") ?: ""
-        val rawErrorLines = parseAllErrors(logContent)
-        appendBuildErrors(rawErrorLines, workspace, logContent)
-        if ("warnings found and -Werror specified" in logContent) {
+fun StringBuilder.appendExcerpt(logContent: String) {
+    appendLine("<details><summary>Excerpt</summary>")
+    appendLine()
+    appendLine("~~~")
+    appendLine(parseStackTrace(logContent))
+    appendLine("~~~")
+    appendLine()
+    appendLine("</details>")
+}
+
+fun buildBuildFailureBody(versionLogs: List<VersionLog>): String = buildString {
+    val workflowRunId = requireEnv("WORKFLOW_RUN_ID")
+    val headSha = requireEnv("HEAD_SHA")
+    val jobIds = getJobIdsByVersion(workflowRunId, versionLogs.flatMap { it.versions })
+    for ([versions, log] in versionLogs) {
+        appendWarningTitle("Build failed: ${versions.joinToString(" and ")}")
+        appendBuildErrors(log)
+        if (werrorMarker in log) {
             appendLine()
             appendLine("_Warning elevated to error by `-Werror`_")
         }
         appendLine()
-        val versionParts = version.split(" and ").map { it.trim() }
-        versionParts.forEach { part ->
-            val jobId = jobIds[part] ?: error("no job id for $part")
+        for (version in versions) {
+            val jobId = jobIds[version] ?: error("no job id for $version")
             val jobUrl = "https://github.com/$repo/actions/runs/$workflowRunId/job/$jobId"
             val rawUrl = "https://github.com/$repo/commit/$headSha/checks/$jobId/logs"
-            appendLine("[$part] \\[[job]($jobUrl)\\] \\[[raw log]($rawUrl)\\]")
+            appendLine("[$version] \\[[job]($jobUrl)\\] \\[[raw log]($rawUrl)\\]")
         }
         appendLine()
-        appendLine("<details><summary>Excerpt</summary>")
-        appendLine()
-        appendLine("~~~")
-        appendLine(parseStackTrace(logContent))
-        appendLine("~~~")
-        appendLine()
-        appendLine("</details>")
+        appendExcerpt(log)
         appendLine()
     }
 }
 
-fun StringBuilder.appendBuildErrors(rawErrorLines: List<String>, workspace: String, logContent: String) {
-    if (rawErrorLines.isNotEmpty()) {
-        for (rawLine in rawErrorLines.take(5)) {
-            appendErrorLine(rawLine, workspace, logContent)
-        }
-        if (rawErrorLines.size > 5) appendLine("_...and ${rawErrorLines.size - 5} more_")
-    } else {
-        val oneLiner = parseOneLiner(logContent)
-        if (oneLiner != null) {
-            val displayLine = oneLiner.trim().removePrefix("e: ").removePrefix("w: ")
-            appendLine("`${sanitizeCodeSpan(displayLine)}`")
-        }
+fun StringBuilder.appendBuildErrors(logContent: String) {
+    val errorLines = parseAllErrors(logContent)
+    if (errorLines.isEmpty()) {
+        val oneLiner = parseOneLiner(logContent) ?: return
+        appendLine("`${sanitizeCodeSpan(oneLiner.removeSeverity())}`")
+        return
     }
+    errorLines.take(maxBuildErrors).forEach { appendErrorLine(it, logContent) }
+    if (errorLines.size > maxBuildErrors) appendLine("_...and ${errorLines.size - maxBuildErrors} more_")
 }
 
-fun StringBuilder.appendErrorLine(rawLine: String, workspace: String, logContent: String) {
-    val display = rawLine.trimStart().removePrefix("e: ")
-        .let {
-            if (workspace.isNotEmpty()) it.replace("file://$workspace/", "").replace("$workspace/", "")
-            else it
-        }
+fun String.removeWorkspace(): String =
+    if (workspace.isEmpty()) this else replace("file://$workspace/", "").replace("$workspace/", "")
+
+fun StringBuilder.appendErrorLine(errorLine: String, logContent: String) {
+    val display = errorLine.trimStart().removePrefix("e: ").removeWorkspace()
     appendLine("- `${sanitizeCodeSpan(display)}`")
-    if (rawLine.trimStart().startsWith("e: ")) {
-        for (cont in parseErrorContinuations(logContent, rawLine)) {
-            appendLine("  - `${sanitizeCodeSpan(cont)}`")
-        }
-        val candidates = parseOverloadCandidates(logContent, rawLine)
-        for (candidate in candidates.take(maxOverloadCandidates)) {
-            appendLine("  - `${sanitizeCodeSpan(candidate)}`")
-        }
-        if (candidates.size > maxOverloadCandidates) {
-            appendLine("  - _...and ${candidates.size - maxOverloadCandidates} more candidates_")
-        }
+    if (!errorLine.isErrorLine) return
+
+    val candidates = parseOverloadCandidates(logContent, errorLine)
+    val details = parseErrorContinuations(logContent, errorLine) + candidates.take(maxOverloadCandidates)
+    details.forEach { appendLine("  - `${sanitizeCodeSpan(it)}`") }
+    if (candidates.size > maxOverloadCandidates) {
+        appendLine("  - _...and ${candidates.size - maxOverloadCandidates} more candidates_")
     }
 }
 
@@ -775,13 +758,9 @@ val failedMergeChecks = mutableListOf<String>()
 data class MergeState(val headSha: String, val mergeable: Boolean?)
 
 fun fetchMergeState(prNumber: String): MergeState {
-    val [status, body] = ghRepoGet("/pulls/$prNumber")
-    if (status.isHttpError) mergeCheckError("Error: could not fetch PR #$prNumber (HTTP $status)")
-    val pr = body as? JsonObject ?: mergeCheckError("Error: unexpected response format for PR #$prNumber")
-    val headSha = (pr.get("head") as? JsonObject)?.get("sha")?.takeIf { it.isJsonPrimitive }?.asString
-        ?: mergeCheckError("Error: head SHA missing for PR #$prNumber")
-    val mergeable = pr.get("mergeable")?.takeIf { it.isJsonPrimitive }?.asBoolean
-    return MergeState(headSha, mergeable)
+    val pr = fetchPullRequest(prNumber) { mergeCheckError(it) }
+    val headSha = pr.headSha() ?: mergeCheckError("Error: head SHA missing for PR #$prNumber")
+    return MergeState(headSha, pr.primitive("mergeable")?.asBoolean)
 }
 
 // GitHub starts computing the merge when first asked, so the run after a new commit regularly asks too early.
@@ -801,30 +780,8 @@ fun fetchMergeStateWaiting(prNumber: String): MergeState {
 // [labels] comes from the listing, so the push path does not fetch them again per pull request.
 data class OpenPr(val number: String, val labels: Set<String>)
 
-fun parseLabelNames(pr: JsonObject): Set<String> {
-    val array = pr.get("labels") as? JsonArray ?: return emptySet()
-    return array.mapNotNullTo(mutableSetOf()) { element ->
-        (element as? JsonObject)?.get("name")?.takeIf { it.isJsonPrimitive }?.asString
-    }
-}
-
-fun getAllOpenPrs(): List<OpenPr> {
-    val prs = mutableListOf<OpenPr>()
-    var page = 1
-    while (true) {
-        val [status, body] = ghRepoGet("/pulls?state=open&per_page=100&page=$page")
-        status.requireSuccess("Error: could not fetch open PRs (HTTP $status), aborting", commentError = false)
-        val array = body as? JsonArray
-            ?: error("Error: unexpected response format for open PRs, aborting", commentError = false)
-        for (element in array) {
-            val pr = element as? JsonObject ?: continue
-            val number = pr.get("number")?.takeIf { it.isJsonPrimitive }?.asString ?: continue
-            prs.add(OpenPr(number, parseLabelNames(pr)))
-        }
-        if (array.size() < 100) break
-        page++
-    }
-    return prs
+fun getAllOpenPrs(): List<OpenPr> = fetchAllPages("/pulls?state=open", "open PRs").mapNotNull { pr ->
+    pr.string("number")?.let { OpenPr(it, pr.array("labels").labelNames()) }
 }
 
 fun buildConflictBody(): String = buildString {
@@ -899,17 +856,25 @@ fun buildDetektCrashBody(logContent: String): String = buildString {
     appendLine()
     val oneLiner = parseOneLiner(logContent)
     if (oneLiner != null) {
-        val displayLine = oneLiner.trim().removePrefix("e: ").removePrefix("w: ")
-        appendLine("`${sanitizeCodeSpan(displayLine)}`")
+        appendLine("`${sanitizeCodeSpan(oneLiner.removeSeverity())}`")
         appendLine()
     }
-    appendLine("<details><summary>Excerpt</summary>")
-    appendLine()
-    appendLine("~~~")
-    appendLine(parseStackTrace(logContent))
-    appendLine("~~~")
-    appendLine()
-    appendLine("</details>")
+    appendExcerpt(logContent)
+}
+
+fun postDetektCrash(prNumber: String, logFile: Path, outcome: String) {
+    val logContent = runCatching { logFile.readText() }.getOrDefault("")
+    if (logContent.isBlank()) {
+        error(
+            "Detekt did not complete successfully AND detekt-run.log does not exist, is null or empty. " +
+                "(outcome: $outcome). " +
+                "Check the workflow run for details.",
+        )
+    }
+    detektComment.post(prNumber, buildDetektCrashBody(logContent)) {
+        "Error: could not post workflow error as comment (HTTP $it)"
+    }
+    println("Detekt did not complete successfully; posted explanatory comment")
 }
 
 fun runDetektMode(prNumber: String) {
@@ -917,47 +882,23 @@ fun runDetektMode(prNumber: String) {
     val outcomeFile = artifactDir / "outcome.txt"
     if (!outcomeFile.exists()) {
         println("Detekt did not run, leaving comment and label as they are")
-        exitProcess(0)
+        return
     }
     val outcome = outcomeFile.readText().trim()
+    val sarifFile = artifactDir / "main.sarif"
 
     detektComment.staleExisting(prNumber)
 
-    val sarifFile = artifactDir / "main.sarif"
-
-    if (!sarifFile.exists()) {
-        if (outcome != "success") {
-            val logFile = artifactDir / "detekt-run.log"
-            val logContent = runCatching { logFile.takeIf { it.exists() }?.readText() }.getOrNull()
-            if (!logContent.isNullOrBlank()) {
-                val body = buildDetektCrashBody(logContent)
-                detektComment.post(prNumber, body) { "Error: could not post workflow error as comment (HTTP $it)" }
-                println("Detekt did not complete successfully; posted explanatory comment")
-                exitProcess(0)
-            } else {
-                error(
-                    "Detekt did not complete successfully AND detekt-run.log does not exist, is null or empty. " +
-                        "(outcome: $outcome). " +
-                        "Check the workflow run for details.",
-                )
-            }
-        }
-        println("No SARIF found, removing detekt label")
-        setLabel(prNumber, detektLabel, false)
-        exitProcess(0)
+    if (!sarifFile.exists() && outcome != "success") {
+        postDetektCrash(prNumber, artifactDir / "detekt-run.log", outcome)
+        return
     }
 
-    val workspace = System.getenv("GITHUB_WORKSPACE") ?: ""
-    val sarif: JsonObject = runCatching { JsonParser.parseString(sarifFile.readText()).asJsonObject }.getOrElse {
-        error("Failed to parse SARIF: ${it.message}")
-    }
-
-    val findings = parseSarifFindings(sarif, workspace)
-
+    val findings = if (sarifFile.exists()) readSarifFindings(sarifFile) else emptyList()
     if (findings.isEmpty()) {
         println("No findings, removing detekt label")
         setLabel(prNumber, detektLabel, false)
-        exitProcess(0)
+        return
     }
 
     detektComment.post(prNumber, buildDetektBody(findings)) { "Error: could not post comment (HTTP $it)" }
@@ -965,36 +906,28 @@ fun runDetektMode(prNumber: String) {
     println("Done: ${findings.size} finding(s) posted")
 }
 
-fun parseSarifFindings(sarif: JsonObject, workspace: String): List<Finding> = buildList {
-    for (run in sarif.getAsJsonArray("runs") ?: JsonArray()) {
-        if (!run.isJsonObject) continue
-        for (result in run.asJsonObject.getAsJsonArray("results") ?: JsonArray()) {
-            if (!result.isJsonObject) continue
-            val resultObj = result.asJsonObject
-            for (loc in resultObj.getAsJsonArray("locations") ?: JsonArray()) {
-                if (!loc.isJsonObject) continue
-                val phys = loc.asJsonObject.getAsJsonObject("physicalLocation") ?: continue
-                val uri = phys.getAsJsonObject("artifactLocation")?.get("uri")
-                    ?.takeIf { it.isJsonPrimitive }?.asString ?: continue
-                val region = phys.getAsJsonObject("region") ?: JsonObject()
-                val line = region.get("startLine")
-                    ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }
-                    ?.asInt?.takeIf { it > 0 } ?: 1
-                val ruleId = resultObj.get("ruleId")
-                    ?.takeIf { it.isJsonPrimitive }?.asString ?: "Unknown"
-                val message = resultObj.getAsJsonObject("message")?.get("text")
-                    ?.takeIf { it.isJsonPrimitive }?.asString ?: ""
-                val path = normalizePath(uri, workspace)
-                add(Finding(path, line, ruleId, message))
-            }
-        }
+fun readSarifFindings(sarifFile: Path): List<Finding> {
+    val sarif = runCatching { JsonParser.parseString(sarifFile.readText()).asJsonObject }.getOrElse {
+        error("Failed to parse SARIF: ${it.message}")
+    }
+    return sarif.objects("runs").flatMap { it.objects("results") }.flatMap { it.toFindings() }
+}
+
+fun JsonObject.toFindings(): List<Finding> {
+    val ruleId = string("ruleId") ?: "Unknown"
+    val message = obj("message")?.string("text").orEmpty()
+    return objects("locations").mapNotNull { it.obj("physicalLocation") }.mapNotNull { location ->
+        val uri = location.obj("artifactLocation")?.string("uri") ?: return@mapNotNull null
+        val startLine = location.obj("region")?.primitive("startLine")?.takeIf { it.isNumber }
+        val line = startLine?.asInt?.coerceAtLeast(1) ?: 1
+        Finding(normalizePath(uri), line, ruleId, message)
     }
 }
 
 // Posted when the run is red but carries no log to quote. Every reason for a missing artifact looks the same
 // from here, so it names the conclusion instead of guessing.
 fun buildGenericFailureBody(conclusion: String): String = buildString {
-    val workflowRunId = System.getenv("WORKFLOW_RUN_ID") ?: error("WORKFLOW_RUN_ID not set")
+    val workflowRunId = requireEnv("WORKFLOW_RUN_ID")
     appendWarningTitle("Build failed")
     appendLine()
     appendLine("The build workflow finished with `${sanitizeCodeSpan(conclusion)}` but uploaded no error log.")
@@ -1004,46 +937,54 @@ fun buildGenericFailureBody(conclusion: String): String = buildString {
     appendLine("\\[[workflow run](https://github.com/$repo/actions/runs/$workflowRunId)\\]")
 }
 
+fun readVersionLog(version: String, artifactDirVariable: String): VersionLog? {
+    val log = readBuildLog(System.getenv(artifactDirVariable))
+    return if (log.isNullOrBlank()) null else VersionLog(listOf(version), log)
+}
+
+fun postBuildFailure(prNumber: String, body: String) {
+    buildComment.post(prNumber, body) { "Error: could not post build failure comment (HTTP $it)" }
+    setLabel(prNumber, buildLabel, true)
+}
+
+fun handleMissingBuildLogs(prNumber: String) {
+    // Missing artifacts are not proof of a green build: a step failing before its upload leaves them missing
+    // while the run is red. Only the conclusion tells those two apart.
+    val conclusion = requireEnv("WORKFLOW_CONCLUSION").ifEmpty { error("WORKFLOW_CONCLUSION not set") }
+    if (conclusion == "success" || onlyDetektFailed(requireEnv("WORKFLOW_RUN_ID"))) {
+        println("No build failures found, removing build label")
+        setLabel(prNumber, buildLabel, false)
+        return
+    }
+    postBuildFailure(prNumber, buildGenericFailureBody(conclusion))
+    println("Build failed without a log artifact, posted generic comment, added label")
+}
+
 fun runBuildMode(prNumber: String) {
-    val log1 = readBuildLog(System.getenv("ARTIFACT_DIR_1"))
-    val log2 = readBuildLog(System.getenv("ARTIFACT_DIR_2"))
+    val versionLogs = listOfNotNull(
+        readVersionLog("26.2", "ARTIFACT_DIR_1"),
+        readVersionLog("26.3", "ARTIFACT_DIR_2"),
+    )
 
     buildComment.staleExisting(prNumber)
 
-    if (log1.isNullOrBlank() && log2.isNullOrBlank()) {
-        // Missing artifacts are not proof of a green build: a step failing before its upload leaves them missing
-        // while the run is red. Only the conclusion tells those two apart.
-        val conclusion = System.getenv("WORKFLOW_CONCLUSION")?.takeIf { it.isNotEmpty() }
-            ?: error("WORKFLOW_CONCLUSION not set")
-        val runId = System.getenv("WORKFLOW_RUN_ID") ?: error("WORKFLOW_RUN_ID not set")
-        if (conclusion != "success" && !onlyDetektFailed(runId)) {
-            buildComment.post(prNumber, buildGenericFailureBody(conclusion)) {
-                "Error: could not post build failure comment (HTTP $it)"
-            }
-            setLabel(prNumber, buildLabel, true)
-            println("Build failed without a log artifact, posted generic comment, added label")
-            exitProcess(0)
-        }
-        println("No build failures found, removing build label")
-        setLabel(prNumber, buildLabel, false)
-        exitProcess(0)
+    if (versionLogs.isEmpty()) {
+        handleMissingBuildLogs(prNumber)
+        return
     }
 
-    val versions = filterStonecutterDuplicates(listOf("26.2" to log1, "26.3" to log2))
-    buildComment.post(prNumber, buildBuildFailureBody(versions)) {
-        "Error: could not post build failure comment (HTTP $it)"
-    }
-    setLabel(prNumber, buildLabel, true)
+    postBuildFailure(prNumber, buildBuildFailureBody(filterStonecutterDuplicates(versionLogs)))
     println("Done: build failure comment posted, added label")
 }
 
 fun readChangelogErrors(artifactDirPath: String?): String? {
     if (artifactDirPath == null) return null
-    return runCatching {
-        Path(artifactDirPath).toFile().walkTopDown()
+    val errors = runCatching {
+        File(artifactDirPath).walkTopDown()
             .firstOrNull { it.isFile && it.name == "changelog_errors.txt" }
-            ?.readText()?.takeIf { it.isNotBlank() }
+            ?.readText()
     }.getOrNull()
+    return errors?.ifBlank { null }
 }
 
 fun buildChangelogBody(errors: String): String = buildString {
@@ -1053,13 +994,11 @@ fun buildChangelogBody(errors: String): String = buildString {
 }
 
 fun runChangelogMode(prNumber: String) {
-    val workflowConclusion = System.getenv("WORKFLOW_CONCLUSION") ?: ""
-
-    if (workflowConclusion == "success") {
+    if (System.getenv("WORKFLOW_CONCLUSION") == "success") {
         println("Changelog check passed, cleaning up")
         changelogComment.staleExisting(prNumber)
         setLabel(prNumber, changelogLabel, false)
-        exitProcess(0)
+        return
     }
 
     val errors = readChangelogErrors(System.getenv("ARTIFACT_DIR"))
@@ -1086,41 +1025,33 @@ fun extractDependencySection(body: String): List<String>? {
     val lines = body.lines()
     val headingIndex = lines.indexOfFirst { it.trim() == dependencySectionHeading }
     if (headingIndex < 0) return null
-
-    var index = headingIndex + 1
-    while (index < lines.size && lines[index].isBlank()) index++
-
-    val entries = mutableListOf<String>()
-    while (index < lines.size && lines[index].startsWith(dependencyEntryPrefix)) {
-        entries.add(lines[index].trimEnd())
-        index++
-    }
-    return entries
+    return lines.drop(headingIndex + 1)
+        .dropWhile { it.isBlank() }
+        .takeWhile { it.startsWith(dependencyEntryPrefix) }
+        .map { it.trimEnd() }
 }
 
 fun parseDependencySection(sectionLines: List<String>): ParsedDependencySection {
-    val repoOwner = repo.substringBefore("/")
-    val repoName = repo.substringAfter("/")
     val deps = mutableListOf<Dependency>()
     val unrecognized = mutableListOf<String>()
 
     for (line in sectionLines) {
         val urlMatch = dependencyUrlRegex.find(line)
         if (urlMatch != null) {
+            val [linkOwner, depRepo, number] = urlMatch.destructured
             // Links from before the move to the organization still name the old owner. The API answers those with a
             // redirect that ghRequest does not follow, so the old owner, spelled exactly "hannibal002", is read as
             // the current one for every repository.
-            val depOwner = urlMatch.groupValues[1].takeUnless { it == "hannibal002" } ?: repoOwner
-            val depRepo = urlMatch.groupValues[2]
+            val depOwner = if (linkOwner == "hannibal002") currentOwner else linkOwner
             // A number too large for an Int cannot be a pull request. toInt would throw, and nothing catches
             // that: the closed event iterates over every labeled PR and would abandon the rest of them.
-            val depNum = urlMatch.groupValues[3].toIntOrNull()
+            val depNum = number.toIntOrNull()
             if (depNum == null) {
                 unrecognized.add(line)
                 continue
             }
             // Valid, and deliberately produces no dependency. Never a malformed line.
-            if (depOwner == repoOwner && depRepo == "SkyHanni-REPO") continue
+            if (depOwner == currentOwner && depRepo == "SkyHanni-REPO") continue
             deps.add(Dependency(depOwner, depRepo, depNum, line))
             continue
         }
@@ -1129,7 +1060,7 @@ fun parseDependencySection(sectionLines: List<String>): ParsedDependencySection 
             unrecognized.add(line)
             continue
         }
-        deps.add(Dependency(repoOwner, repoName, depNum, line))
+        deps.add(Dependency(currentOwner, currentRepoName, depNum, line))
     }
 
     return ParsedDependencySection(deps, unrecognized)
@@ -1138,31 +1069,28 @@ fun parseDependencySection(sectionLines: List<String>): ParsedDependencySection 
 // A 404 used to count as "not open", so a typo turned the status green. It is reported instead, but never as
 // "does not exist": an unreadable repository and a link pointing at an issue both answer 404 as well.
 fun getDependencyState(dep: Dependency): DependencyState {
-    val [status, body] = ghRequest("GET", "/repos/${dep.owner}/${dep.repoName}/pulls/${dep.pullNumber}")
+    val [owner, repoName, pullNumber, _] = dep
+    val name = "$owner/$repoName#$pullNumber"
+    val [status, body] = ghRequest("GET", "/repos/$owner/$repoName/pulls/$pullNumber")
     if (status == 404) {
-        System.err.println("Warning: dependency ${dep.owner}/${dep.repoName}#${dep.pullNumber} could not be resolved")
+        System.err.println("Warning: dependency $name could not be resolved")
         return DependencyState.UNRESOLVED
     }
-    if (status.isHttpError) {
-        dependencyError("Error: unexpected status $status for dependency ${dep.owner}/${dep.repoName}#${dep.pullNumber}")
-    }
-    val state = (body as? JsonObject)?.get("state")?.takeIf { it.isJsonPrimitive }?.asString
+    if (status.isHttpError) dependencyError("Error: unexpected status $status for dependency $name")
+    val state = (body as? JsonObject)?.string("state")
     // Treating anything unreadable as closed would let the pull request merge, which is the same mistake the 404
     // handling above used to make. A pull request only ever has these two states.
     return when (state) {
         "open" -> DependencyState.OPEN
         "closed" -> DependencyState.CLOSED
-        else -> dependencyError(
-            "Error: dependency ${dep.owner}/${dep.repoName}#${dep.pullNumber} has no usable state (got: $state)",
-            fix = apiFormatErrorFix,
-        )
+        else -> dependencyError("Error: dependency $name has no usable state (got: $state)", fix = apiFormatErrorFix)
     }
 }
 
 // A problem hides the open count, like the comment.
 fun buildDependencyStatusDescription(openCount: Int, problems: DependencyProblems): String = when {
     !problems.isEmpty -> dependencyProblemsTitle(problems.count)
-    openCount > 0 -> "Waiting on $openCount open dependency ${if (openCount == 1) "PR" else "PRs"}"
+    openCount > 0 -> "Waiting on ${openCount.withPlural("open dependency PR")}"
     else -> "All dependency PRs are resolved"
 }
 
@@ -1178,15 +1106,9 @@ fun setDependencyStatus(headSha: String, openDependencies: List<Dependency>, pro
 // Throws DependencyCheckException when this PR could not be evaluated. Callers that iterate over many PRs
 // must use tryCheckPrDependencies instead.
 fun checkPrDependencies(issueNumber: String, trigger: DependencyTrigger? = null) {
-    val [status, body] = ghRepoGet("/pulls/$issueNumber")
-    if (status.isHttpError) {
-        dependencyError("Error: could not fetch PR #$issueNumber (HTTP $status)")
-    }
-    val pr = body as? JsonObject ?: dependencyError("Error: unexpected response format for PR #$issueNumber")
-    val prBody = pr.get("body")?.takeIf { !it.isJsonNull }?.asString ?: ""
-
-    val headSha = (pr.get("head") as? JsonObject)?.get("sha")?.takeIf { it.isJsonPrimitive }?.asString
-        ?: dependencyError("Error: head SHA missing for PR #$issueNumber")
+    val pr = fetchPullRequest(issueNumber) { dependencyError(it) }
+    val prBody = pr.string("body").orEmpty()
+    val headSha = pr.headSha() ?: dependencyError("Error: head SHA missing for PR #$issueNumber")
 
     // No early exit for a section without entries: one holding nothing but the template placeholder has no
     // dependency and still has a problem to report. An empty entry list costs no requests below anyway.
@@ -1195,14 +1117,15 @@ fun checkPrDependencies(issueNumber: String, trigger: DependencyTrigger? = null)
     val deps = parsed?.dependencies.orEmpty()
 
     // Resolved once per entry, the state is needed twice below and a second pass would double the requests.
-    val evaluated = deps.map { it to getDependencyState(it) }
-    val openDeps = evaluated.filter { it.second == DependencyState.OPEN }.map { it.first }
+    val depsByState = deps.groupBy { getDependencyState(it) }
+    val openDeps = depsByState[DependencyState.OPEN].orEmpty()
 
-    val unrecognized = parsed?.unrecognizedLines.orEmpty()
+    val [placeholders, malformed] = parsed?.unrecognizedLines.orEmpty()
+        .partition { it.trim() == dependencyTemplatePlaceholder }
     val problems = DependencyProblems(
-        unresolved = evaluated.filter { it.second == DependencyState.UNRESOLVED }.map { it.first },
-        malformed = unrecognized.filterNot { it.trim() == dependencyTemplatePlaceholder },
-        hasPlaceholder = unrecognized.any { it.trim() == dependencyTemplatePlaceholder },
+        unresolved = depsByState[DependencyState.UNRESOLVED].orEmpty(),
+        malformed = malformed,
+        hasPlaceholder = placeholders.isNotEmpty(),
         hasDuplicateHeading = countDependencyHeadings(prBody) > 1,
     )
 
@@ -1212,14 +1135,13 @@ fun checkPrDependencies(issueNumber: String, trigger: DependencyTrigger? = null)
     handleDependencyComment(issueNumber, deps, openDeps, problems, trigger)
 
     val summary = when {
-        !problems.isEmpty -> "has ${problems.count} section ${if (problems.count == 1) "problem" else "problems"}"
+        !problems.isEmpty -> "has ${problems.count.withPlural("section problem")}"
         openDeps.isNotEmpty() -> "has open dependencies"
         sectionLines == null -> "no Dependencies section"
         else -> "all dependencies resolved"
     }
     println("PR #$issueNumber: $summary")
 }
-
 
 fun skipFailedDependencyCheck(issueNumber: String, reason: String) {
     System.err.println("Warning: could not evaluate dependencies of PR #$issueNumber ($reason), skipping")
@@ -1238,61 +1160,21 @@ fun tryCheckPrDependencies(issueNumber: String, trigger: DependencyTrigger? = nu
     }
 }
 
-fun fetchAllLabeledOpenPRs(): List<JsonObject> {
-    val result = mutableListOf<JsonObject>()
-    val encoded = URLEncoder.encode(dependencyLabel, StandardCharsets.UTF_8).replace("+", "%20")
-    var page = 1
-    while (true) {
-        val [status, body] = ghRepoGet("/issues?labels=$encoded&state=open&per_page=100&page=$page")
-        if (status.isHttpError) {
-            error("Error: could not fetch labeled PRs (HTTP $status)", commentError = false)
-        }
-        val array = body as? JsonArray ?: break
-        for (element in array) {
-            val obj = element as? JsonObject ?: continue
-            if (obj.get("pull_request") == null) continue
-            result.add(obj)
-        }
-        if (array.size() < 100) break
-        page++
-    }
-    return result
-}
+fun fetchAllLabeledOpenPRs(): List<JsonObject> =
+    fetchAllPages("/issues?labels=${dependencyLabel.encodeForPath()}&state=open", "labeled PRs")
+        .filter { it.has("pull_request") }
 
-
-fun fetchAllOpenPRs(): List<JsonObject> {
-    val result = mutableListOf<JsonObject>()
-    var page = 1
-    while (true) {
-        val [status, body] = ghRepoGet("/issues?state=open&per_page=100&page=$page")
-        if (status.isHttpError) {
-            error("Error: could not fetch open PRs (HTTP $status)", commentError = false)
-        }
-        val array = body as? JsonArray ?: break
-        for (element in array) {
-            val obj = element as? JsonObject ?: continue
-            if (obj.get("pull_request") == null) continue
-            result.add(obj)
-        }
-        if (array.size() < 100) break
-        page++
-    }
-    return result
-}
+fun fetchAllOpenPRs(): List<JsonObject> =
+    fetchAllPages("/issues?state=open", "open PRs").filter { it.has("pull_request") }
 
 fun recheckPRsDependingOn(targetPrNum: Int) {
-    val repoOwner = repo.substringBefore("/")
-    val repoName = repo.substringAfter("/")
     println("Rechecking all open PRs that depend on #$targetPrNum")
     for (pr in fetchAllOpenPRs()) {
-        val num = pr.get("number")?.takeIf { it.isJsonPrimitive }?.asString ?: continue
+        val num = pr.string("number") ?: continue
         if (num.toIntOrNull() == targetPrNum) continue
-        val body = pr.get("body")?.takeIf { !it.isJsonNull }?.asString ?: ""
-        val sectionLines = extractDependencySection(body) ?: continue
+        val sectionLines = extractDependencySection(pr.string("body").orEmpty()) ?: continue
         val deps = parseDependencySection(sectionLines).dependencies
-        if (deps.any { it.owner == repoOwner && it.repoName == repoName && it.pullNumber == targetPrNum }) {
-            tryCheckPrDependencies(num)
-        }
+        if (deps.any { it.isOwnPr(targetPrNum) }) tryCheckPrDependencies(num)
     }
 }
 
@@ -1307,8 +1189,7 @@ val dependencyStatePrefix = "This PR is"
 val dependencyProblemsTitlePrefix = "### $warningIcon The dependency section has"
 
 // The count sits at the end, so the prefix above stays stable.
-fun dependencyProblemsTitle(count: Int): String =
-    "The dependency section has $count ${if (count == 1) "problem" else "problems"}"
+fun dependencyProblemsTitle(count: Int): String = "The dependency section has ${count.withPlural("problem")}"
 
 // Trigger link format must stay identical when building and recognizing trigger entries.
 fun dependencyTriggerLink(pullNumber: Int): String = "- https://github.com/$repo/pull/$pullNumber"
@@ -1323,15 +1204,11 @@ fun StringBuilder.appendDependencyState(openDependencies: List<Dependency>) {
     val word = if (openDependencies.size == 1) "dependency" else "dependencies"
     appendLine("$dependencyStatePrefix now waiting on the following $word:")
 
-    for (dep in openDependencies) {
-        appendLine("- ${dep.link}")
-    }
+    openDependencies.forEach { appendLine("- ${it.link}") }
 }
 
 fun StringBuilder.appendProblemLines(lines: List<String>) {
-    for (line in lines) {
-        appendLine("- `${sanitizeCodeSpan(line)}`")
-    }
+    lines.forEach { appendLine("- `${sanitizeCodeSpan(it)}`") }
     appendLine()
 }
 
@@ -1417,15 +1294,9 @@ fun handleDependencyComment(
     problems: DependencyProblems,
     trigger: DependencyTrigger?,
 ) {
-    val repoOwner = repo.substringBefore("/")
-    val repoName = repo.substringAfter("/")
     // A close event matters only if the closed pull request is listed as a dependency. Removing the line
     // before the event runs is therefore intentionally silent.
-    val matchingTrigger = trigger?.takeIf { closed ->
-        dependencies.any { [depOwner, depRepoName, depPullNumber] ->
-            depOwner == repoOwner && depRepoName == repoName && depPullNumber == closed.pullNumber
-        }
-    }
+    val matchingTrigger = trigger?.takeIf { closed -> dependencies.any { it.isOwnPr(closed.pullNumber) } }
 
     // Skips this pull request instead of ending the loop over all of them. Reading no comments must not count as
     // nothing announced, the missing marker would read as resolved and post the announcement twice.
@@ -1474,35 +1345,27 @@ fun handleDependencyComment(
     dependencyComment.staleAll(outdated) { System.err.println("Warning: $it on PR #$issueNumber") }
 }
 
-fun runDependenciesModeForOpenPr(prNum: String?) {
-    val num = prNum ?: run { println("PR_NUMBER not set, skipping"); return }
+fun runDependenciesModeForOpenPr(prNumber: String) {
     // This PR is the one the workflow was triggered for, so a failure belongs on it as a comment.
     try {
-        checkPrDependencies(num)
+        checkPrDependencies(prNumber)
     } catch (e: DependencyCheckException) {
-        error(e.message ?: "Error: dependency check failed for PR #$num", fix = e.fix)
+        error(e.message ?: "Error: dependency check failed for PR #$prNumber", fix = e.fix)
     }
-    if (System.getenv("PR_ACTION") == "reopened") {
-        val targetPrNum = num.toIntOrNull() ?: return
-        recheckPRsDependingOn(targetPrNum)
-    }
+    if (System.getenv("PR_ACTION") == "reopened") prNumber.toIntOrNull()?.let { recheckPRsDependingOn(it) }
 }
 
-fun recheckLabeledPRsAfterClose(trigger: DependencyTrigger) {
-    for (pr in fetchAllLabeledOpenPRs()) {
-        val num = pr.get("number")?.takeIf { it.isJsonPrimitive }?.asString ?: continue
-        tryCheckPrDependencies(num, trigger)
-    }
-}
+fun recheckLabeledPRsAfterClose(trigger: DependencyTrigger) =
+    fetchAllLabeledOpenPRs().mapNotNull { it.string("number") }.forEach { tryCheckPrDependencies(it, trigger) }
 
-fun runDependenciesMode(prState: String, prNum: String?, merged: Boolean) {
+fun runDependenciesMode(prState: String, prNumber: String, merged: Boolean) {
     if (prState != "closed") {
-        runDependenciesModeForOpenPr(prNum)
+        runDependenciesModeForOpenPr(prNumber)
         return
     }
 
-    println("PR ${prNum ?: "unknown"} closed (merged=$merged), rechecking all open PRs with label \"$dependencyLabel\"")
-    val closedPrNum = prNum?.toIntOrNull() ?: error("PR_NUMBER not set or invalid for closed event", commentError = false)
+    println("PR $prNumber closed (merged=$merged), rechecking all open PRs with label \"$dependencyLabel\"")
+    val closedPrNum = prNumber.toIntOrNull() ?: error("PR_NUMBER invalid for closed event", commentError = false)
     recheckLabeledPRsAfterClose(DependencyTrigger(closedPrNum, merged))
 }
 
@@ -1534,14 +1397,9 @@ fun setKeywordLabelStatus(headSha: String, entry: KeywordLabel, keywordPresent: 
 }
 
 fun runKeywordLabelMode(prNumber: String) {
-    val [status, body] = ghRepoGet("/pulls/$prNumber")
-    if (status.isHttpError) error("Error: could not fetch PR #$prNumber (HTTP $status)")
-    val pr = body as? JsonObject ?: error("Error: unexpected response format for PR #$prNumber")
-    val prBody = pr.get("body")?.takeIf { !it.isJsonNull }?.asString ?: ""
-    val headSha = (pr.get("head") as? JsonObject)?.get("sha")?.takeIf { it.isJsonPrimitive }?.asString
-        ?: error("Error: head SHA missing for PR #$prNumber")
-
-    val bodyLines = prBody.lines()
+    val pr = fetchPullRequest(prNumber)
+    val headSha = pr.headSha() ?: error("Error: head SHA missing for PR #$prNumber")
+    val bodyLines = pr.string("body").orEmpty().lines()
     val currentLabels = getPrLabels(prNumber)
     // Fetched once for all entries. A comment posted inside the loop is missing here and a collapsed one still
     // carries its old text, but every entry only ever matches its own marker id, so neither can reach another
@@ -1586,22 +1444,10 @@ fun runKeywordLabelMode(prNumber: String) {
     }
 }
 
-// Ends the run on a failed page, a partial listing would read as complete.
-fun fetchAllPages(path: String, what: String): List<JsonObject> = buildList {
-    var page = 1
-    while (true) {
-        val [status, body] = ghRepoGet("$path?per_page=100&page=$page")
-        status.requireSuccess("Error: could not fetch $what (HTTP $status)", commentError = false)
-        val array = body as? JsonArray ?: error("Error: unexpected response format for $what", commentError = false)
-        array.mapNotNullTo(this) { it as? JsonObject }
-        if (array.size() < 100) break
-        page++
-    }
+fun JsonObject.time(name: String, what: String): Instant {
+    val time = string(name)?.let { runCatching { Instant.parse(it) }.getOrNull() }
+    return time ?: error("Error: unreadable timestamp in $what", commentError = false)
 }
-
-fun parseApiTime(element: JsonElement?, what: String): Instant =
-    element?.takeIf { it.isJsonPrimitive }?.asString?.let { runCatching { Instant.parse(it) }.getOrNull() }
-        ?: error("Error: unreadable timestamp in $what", commentError = false)
 
 data class LabelEvent(val added: Boolean, val byBot: Boolean, val time: Instant)
 
@@ -1609,13 +1455,14 @@ data class LabelEvent(val added: Boolean, val byBot: Boolean, val time: Instant)
 fun fetchPartiallyApprovedLabelEvents(prNumber: String): List<LabelEvent> {
     val what = "events of PR #$prNumber"
     return fetchAllPages("/issues/$prNumber/events", what).mapNotNull { event ->
-        val type = event.get("event")?.takeIf { it.isJsonPrimitive }?.asString
+        val type = event.string("event")
         if (type != "labeled" && type != "unlabeled") return@mapNotNull null
-        val label = (event.get("label") as? JsonObject)?.get("name")?.takeIf { it.isJsonPrimitive }?.asString
-        if (label != partiallyApprovedLabel) return@mapNotNull null
-        val actorType = (event.get("actor") as? JsonObject)?.get("type")?.takeIf { it.isJsonPrimitive }?.asString
-        val time = parseApiTime(event.get("created_at"), what)
-        LabelEvent(added = type == "labeled", byBot = actorType == "Bot", time = time)
+        if (event.obj("label")?.string("name") != partiallyApprovedLabel) return@mapNotNull null
+        LabelEvent(
+            added = type == "labeled",
+            byBot = event.obj("actor")?.string("type") == "Bot",
+            time = event.time("created_at", what),
+        )
     }.sortedBy { it.time }
 }
 
@@ -1625,31 +1472,25 @@ data class Approval(val login: String, val time: Instant)
 fun fetchApprovals(prNumber: String): List<Approval> {
     val what = "reviews of PR #$prNumber"
     return fetchAllPages("/pulls/$prNumber/reviews", what).mapNotNull { review ->
-        if (review.get("state")?.takeIf { it.isJsonPrimitive }?.asString != "APPROVED") return@mapNotNull null
-        val login = (review.get("user") as? JsonObject)?.get("login")?.takeIf { it.isJsonPrimitive }?.asString
-            ?: return@mapNotNull null
-        Approval(login, parseApiTime(review.get("submitted_at"), what))
+        if (review.string("state") != "APPROVED") return@mapNotNull null
+        val login = review.obj("user")?.string("login") ?: return@mapNotNull null
+        Approval(login, review.time("submitted_at", what))
     }
 }
 
 fun canApprove(login: String): Boolean {
-    val encoded = URLEncoder.encode(login, StandardCharsets.UTF_8)
-    val [status, body] = ghRepoGet("/collaborators/$encoded/permission")
+    val [status, body] = ghRepoGet("/collaborators/${login.encodeForPath()}/permission")
     // An account the API cannot resolve counts as one without rights.
     if (status == 404) return false
     status.requireSuccess("Error: could not fetch the permission of $login (HTTP $status)", commentError = false)
-    val permission = (body as? JsonObject)?.get("permission")?.takeIf { it.isJsonPrimitive }?.asString
-    return permission in approvingPermissions
+    return (body as? JsonObject)?.string("permission") in approvingPermissions
 }
 
 // Null when the pull request may get the label, otherwise why it may not.
 fun fetchLabelBlocker(prNumber: String): String? {
-    val [status, body] = ghRepoGet("/pulls/$prNumber")
-    status.requireSuccess("Error: could not fetch PR #$prNumber (HTTP $status)", commentError = false)
-    val pr = body as? JsonObject ?: error("Error: unexpected response format for PR #$prNumber", commentError = false)
-    val state = pr.get("state")?.takeIf { it.isJsonPrimitive }?.asString
-        ?: error("Error: state missing for PR #$prNumber", commentError = false)
-    val draft = pr.get("draft")?.takeIf { it.isJsonPrimitive }?.asBoolean
+    val pr = fetchPullRequest(prNumber) { error(it, commentError = false) }
+    val state = pr.string("state") ?: error("Error: state missing for PR #$prNumber", commentError = false)
+    val draft = pr.primitive("draft")?.asBoolean
         ?: error("Error: draft flag missing for PR #$prNumber", commentError = false)
     return when {
         state != "open" -> "not open"
@@ -1687,8 +1528,7 @@ fun runPartiallyApprovedMode(prNumber: String) {
     }
 
     // Not setLabel, which only warns: the label is all this mode does.
-    val payload = mapOf("labels" to listOf(partiallyApprovedLabel))
-    val [status, _] = ghRequest("POST", "/repos/$repo/issues/$prNumber/labels", payload)
+    val status = addLabel(prNumber, partiallyApprovedLabel)
     status.requireSuccess("Error: could not add $partiallyApprovedLabel label (HTTP $status)", commentError = false)
     println("PR #$prNumber: labeled ${if (removedByBot) "again after a removal by a bot" else "after an approval"}")
 }
@@ -1720,9 +1560,7 @@ if (mode == "merge_conflict") {
 val prNumber: String = prNumberEnv ?: run { println("PR_NUMBER not set, skipping"); exitProcess(0) }
 
 if (mode == "dependencies") {
-    val prState = System.getenv("PR_STATE") ?: error("PR_STATE not set")
-    val prMerged = System.getenv("PR_MERGED") == "true"
-    runDependenciesMode(prState, prNumberEnv, prMerged)
+    runDependenciesMode(requireEnv("PR_STATE"), prNumber, merged = System.getenv("PR_MERGED") == "true")
     if (failedDependencyChecks.isNotEmpty()) {
         // No comment here, PR_NUMBER points at the triggering PR, not at the ones that failed.
         error(

@@ -100,4 +100,4 @@ jobs:
                     HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
                     WORKFLOW_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
                     MODE: build
-                run: kotlinc -script .github/scripts/pr_review.main.kts
+                run: kotlinc -Xname-based-destructuring=complete -script .github/scripts/pr_review.main.kts
