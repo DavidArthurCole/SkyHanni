@@ -1,14 +1,14 @@
-# Execution context: base branch code, called by Detekt workflow
+# Execution context: base branch code, called by Build workflow
 name: Detekt Review
 
 on:
     workflow_run:
-        workflows: [ "Detekt" ]
+        workflows: [ "Build" ]
         types: [ completed ]
 
 
 concurrency:
-    group: detekt-review-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+    group: detekt-review-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
     cancel-in-progress: true
 
 permissions:
@@ -85,6 +85,5 @@ jobs:
                     GITHUB_REPOSITORY: ${{ github.repository }}
                     PR_NUMBER: ${{ steps.pr.outputs.number }}
                     ARTIFACT_DIR: ${{ runner.temp }}/detekt-artifact
-                    WORKFLOW_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
                     MODE: detekt
                 run: kotlinc -script .github/scripts/pr_review.main.kts

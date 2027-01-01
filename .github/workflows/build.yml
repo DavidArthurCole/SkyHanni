@@ -39,8 +39,10 @@ jobs:
                 versions/${{ matrix.minecraft_version }}/build/kspCaches
                 versions/${{ matrix.minecraft_version }}/build/ksp-*-state-*.txt
                 versions/${{ matrix.minecraft_version }}/build/tmp
+                versions/${{ matrix.minecraft_version }}/build/detekt-cache
                 .gradle/*/executionHistory
                 .gradle/*/fileHashes
+                .gradle/buildOutputCleanup
         steps:
             -   name: Checkout code
                 uses: actions/checkout@v6
@@ -71,7 +73,7 @@ jobs:
                     VERSION_BUILD_DIR: versions/${{ matrix.minecraft_version }}/build
                 run: |
                     echo "::notice::Incremental assemble failed with restored state $MATCHED_KEY, rebuilding clean"
-                    ./gradlew --stop && rm -rf "$VERSION_BUILD_DIR" .gradle/*/executionHistory .gradle/*/fileHashes
+                    ./gradlew --stop && rm -rf "$VERSION_BUILD_DIR" .gradle/*/executionHistory .gradle/*/fileHashes .gradle/buildOutputCleanup
             -   name: Build with Gradle w/retry (clean)
                 id: assemble_clean
                 if: steps.discard_build_state.outcome == 'success'
@@ -107,6 +109,38 @@ jobs:
                 with:
                     path: build/libs/SkyHanni-*-mc${{ matrix.minecraft_version }}.jar
                     archive: false
+            -   name: Run detekt main (w/ typing analysis) w/gradle retry
+                id: detekt
+                if: matrix.minecraft_version == '26.3' && steps.assemble.outputs.outcome == 'success'
+                continue-on-error: true
+                uses: ./.github/actions/gradle-retry
+                with:
+                    gradle-command: ${{ matrix.minecraft_version }}:detektMain --stacktrace
+            -   name: Save detekt artifact
+                if: steps.detekt.outcome == 'success' || steps.detekt.outcome == 'failure'
+                env:
+                    DETEKT_OUTCOME: ${{ steps.detekt.outcome }}
+                run: |
+                    mkdir -p detekt-artifact
+                    echo "$DETEKT_OUTCOME" > detekt-artifact/outcome.txt
+                    if [ -f "build/reports/detekt/main.sarif" ]; then
+                        cp build/reports/detekt/main.sarif detekt-artifact/main.sarif
+                    fi
+                    if [ "$DETEKT_OUTCOME" = "failure" ]; then
+                        cp "$GITHUB_WORKSPACE/gradle-output.log" detekt-artifact/detekt-run.log 2>/dev/null || true
+                    fi
+            -   name: Upload detekt artifact
+                if: steps.detekt.outcome == 'success' || steps.detekt.outcome == 'failure'
+                uses: actions/upload-artifact@v7
+                with:
+                    name: detekt-output
+                    path: detekt-artifact/
+            -   name: Annotate detekt failures
+                if: steps.detekt.outcome == 'failure'
+                continue-on-error: true
+                run: |
+                    chmod +x .github/scripts/process_detekt_sarif.sh
+                    ./.github/scripts/process_detekt_sarif.sh detekt-artifact/main.sarif
             # Skipped after a failed assemble: the test failure would only be a follow-up, and two logs under
             # one artifact name would be read back in directory order.
             -   name: Test with Gradle w/retry
@@ -143,10 +177,27 @@ jobs:
                     path: ${{ env.BUILD_STATE_PATHS }}
                     key: build-state-v1-${{ matrix.minecraft_version }}-${{ github.sha }}
             # Assemble and test are both continue-on-error, so this step is what makes either of them red.
-            # A newly added continue-on-error step has to be listed here too.
+            # A newly added continue-on-error step has to be listed here too, except for detekt, which has its own job.
             -   name: Fail job if assemble or test failed
                 if: steps.assemble.outputs.outcome == 'failure' || steps.test.outcome == 'failure'
                 run: exit 1
+
+    detekt:
+        runs-on: ubuntu-latest
+        name: Run detekt
+        needs: build
+        if: ${{ always() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
+        steps:
+            -   name: Download detekt artifact
+                uses: actions/download-artifact@v8
+                with:
+                    name: detekt-output
+                    path: detekt-artifact/
+            -   name: Check detekt outcome
+                run: |
+                    outcome=$(cat detekt-artifact/outcome.txt)
+                    echo "detekt: $outcome"
+                    [ "$outcome" = "success" ]
 
     verify:
         runs-on: ubuntu-latest

@@ -527,10 +527,12 @@ Conflict Comment, Dependency Label, Description Keyword Labels and Remove All La
 Detekt runs automatically on every pull request. When findings are present, they are posted as a comment on the PR and the `Detekt`
 label is applied.
 
-- `.github/workflows/detekt.yml`: Triggered by `pull_request`. Runs with `contents: read` only. Runs `detektMain` and uploads the
+- `.github/workflows/build.yml`: Runs with `contents: read` only. The 26.3 job runs `detektMain` right after the assemble step, so it
+  reuses the compiled classes, and uploads the
   [SARIF](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support)
-  output as an artifact named `detekt-output`. Fork code never executes with write access.
-- `.github/workflows/detekt-review.yml`: Triggered by `workflow_run` on completion of `detekt.yml`. Always uses the version from the
+  output as an artifact named `detekt-output`. The `Run detekt` job reports the result as its own check. Fork code never executes
+  with write access.
+- `.github/workflows/detekt-review.yml`: Triggered by `workflow_run` on completion of `build.yml`. Always uses the version from the
   base branch, so a fork PR cannot modify it. Runs with `issues: write`, `pull-requests: write`, and `actions: read`. Downloads the
   artifact to `runner.temp` (outside the workspace) and runs the review script. The script only reads the pre-generated SARIF, so fork
   code has no influence over what runs here.

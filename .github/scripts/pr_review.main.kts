@@ -105,6 +105,7 @@ data class CommentType(val markerId: String, val expandLabel: String) {
 }
 
 val detektLabel = "Detekt"
+val detektJobName = "Run detekt"
 val detektComment = CommentType("detekt-review", "Show previous warnings")
 
 val buildLabel = "Fails Multi-Version"
@@ -325,7 +326,7 @@ fun ghRequest(method: String, path: String, payload: Any? = null): Pair<Int, Jso
 fun ghRepoGet(path: String): Pair<Int, JsonElement> = ghRequest("GET", "/repos/$repo$path")
 
 fun postComment(prNumber: String, body: String): Int {
-    val (status, _) = ghRequest("POST", "/repos/$repo/issues/$prNumber/comments", mapOf("body" to body))
+    val [status, _] = ghRequest("POST", "/repos/$repo/issues/$prNumber/comments", mapOf("body" to body))
     return status
 }
 
@@ -336,11 +337,11 @@ fun postPrComment(prNumber: String, body: String, commentError: Boolean = true, 
 
 fun setLabel(prNumber: String, label: String, hasFindings: Boolean) {
     if (hasFindings) {
-        val (status, _) = ghRequest("POST", "/repos/$repo/issues/$prNumber/labels", mapOf("labels" to listOf(label)))
+        val [status, _] = ghRequest("POST", "/repos/$repo/issues/$prNumber/labels", mapOf("labels" to listOf(label)))
         if (status.isHttpError) System.err.println("Warning: could not add $label label (HTTP $status)")
     } else {
         val encoded = URLEncoder.encode(label, StandardCharsets.UTF_8).replace("+", "%20")
-        val (status, _) = ghRequest("DELETE", "/repos/$repo/issues/$prNumber/labels/$encoded")
+        val [status, _] = ghRequest("DELETE", "/repos/$repo/issues/$prNumber/labels/$encoded")
         if (status.isHttpError && status != 404) System.err.println("Warning: could not remove $label label (HTTP $status)")
     }
 }
@@ -363,12 +364,12 @@ fun setCommitStatus(
     val runId = System.getenv("GITHUB_RUN_ID")
     if (runId != null) payload["target_url"] = "https://github.com/$repo/actions/runs/$runId"
 
-    val (status, _) = ghRequest("POST", "/repos/$repo/statuses/$headSha", payload)
+    val [status, _] = ghRequest("POST", "/repos/$repo/statuses/$headSha", payload)
     if (status.isHttpError) onFailure(status)
 }
 
 fun getPrLabels(prNumber: String): Set<String> {
-    val (status, body) = ghRepoGet("/issues/$prNumber/labels")
+    val [status, body] = ghRepoGet("/issues/$prNumber/labels")
     if (status.isHttpError) return emptySet()
     val array = body as? JsonArray ?: return emptySet()
     return array.mapNotNull { element ->
@@ -419,15 +420,13 @@ fun buildDetektBody(findings: List<Finding>): String = buildString {
     appendLine("\n</details>")
 }
 
-fun StringBuilder.appendCompact(findings: List<Finding>) {
-    for (finding in findings) {
-        val fileName = finding.path.substringAfterLast('/')
-        // The message renders outside the code span, so it keeps the full Markdown escaping.
-        val message = sanitize(finding.message)
-        val className = sanitizeCodeSpan(fileName)
-        val line = finding.line
-        appendLine("- ```$className:$line```: $message")
-    }
+fun StringBuilder.appendCompact(findings: List<Finding>) = findings.forEach { [path, line, _, message] ->
+    val fileName = path.substringAfterLast('/')
+    // The message renders outside the code span, so it keeps the full Markdown escaping.
+    val message = sanitize(message)
+    val className = sanitizeCodeSpan(fileName)
+    val line = line
+    appendLine("- ```$className:$line```: $message")
 }
 
 fun StringBuilder.appendFull(findings: List<Finding>) {
@@ -457,7 +456,7 @@ data class StateComment(val comment: PrComment, val state: String)
 fun forEachComment(prNumber: String, onFailure: (String) -> Nothing = { error(it) }, action: (PrComment) -> Boolean) {
     var page = 1
     while (true) {
-        val (status, body) = ghRepoGet("/issues/$prNumber/comments?per_page=100&page=$page")
+        val [status, body] = ghRepoGet("/issues/$prNumber/comments?per_page=100&page=$page")
         if (status.isHttpError) onFailure("Error: could not fetch PR comments (HTTP $status)")
         val array = body as? JsonArray ?: onFailure("Error: unexpected response format for PR comments")
         for (element in array) {
@@ -545,7 +544,7 @@ fun CommentType.markAsStale(
         appendLine("</details>")
     }
 
-    val (status, _) = ghRequest("PATCH", "/repos/$repo/issues/comments/${comment.id}", mapOf("body" to staleBody))
+    val [status, _] = ghRequest("PATCH", "/repos/$repo/issues/comments/${comment.id}", mapOf("body" to staleBody))
 
     if (status.isHttpError) onFailure("Error: could not mark comment as stale (HTTP $status)")
 }
@@ -667,25 +666,37 @@ fun filterStonecutterDuplicates(versions: List<Pair<String, String?>>): List<Pai
     return listOf(combinedLabel to keep.second)
 }
 
+fun fetchJobs(runId: String): List<JsonObject> {
+    val [status, body] = ghRepoGet("/actions/runs/$runId/jobs?per_page=100")
+    if (status.isHttpError) return emptyList()
+    val jobs = (body as? JsonObject)?.get("jobs") as? JsonArray ?: return emptyList()
+    return jobs.mapNotNull { it as? JsonObject }
+}
+
 fun getJobIdsByVersion(runId: String, versionLabels: List<String>): Map<String, Long> {
-    val (status, body) = ghRepoGet("/actions/runs/$runId/jobs?per_page=100")
-    if (status.isHttpError) return emptyMap()
-    val jobs = (body as? JsonObject)?.get("jobs") as? JsonArray ?: return emptyMap()
+    val jobs = fetchJobs(runId)
     val result = mutableMapOf<String, Long>()
     for (label in versionLabels) {
-        val job = jobs.find { it.isJsonObject && it.asJsonObject.get("name")?.asString?.contains(label) == true } ?: continue
-        val jobId = job.asJsonObject.get("id")?.asLong ?: continue
+        val job = jobs.find { it.get("name")?.asString?.contains(label) == true } ?: continue
+        val jobId = job.get("id")?.asLong ?: continue
         result[label] = jobId
     }
     return result
 }
 
+fun onlyDetektFailed(runId: String): Boolean {
+    val failedJobs = fetchJobs(runId).filter { job ->
+        job.get("conclusion")?.takeIf { it.isJsonPrimitive }?.asString == "failure"
+    }
+    return failedJobs.isNotEmpty() && failedJobs.all { it.get("name")?.asString == detektJobName }
+}
+
 fun buildBuildFailureBody(versions: List<Pair<String, String?>>): String = buildString {
     val workflowRunId = System.getenv("WORKFLOW_RUN_ID") ?: error("WORKFLOW_RUN_ID not set")
     val headSha = System.getenv("HEAD_SHA") ?: error("HEAD_SHA not set")
-    val allVersionParts = versions.flatMap { (v, _) -> v.split(" and ").map { it.trim() } }.distinct()
+    val allVersionParts = versions.flatMap { [v, _] -> v.split(" and ").map { it.trim() } }.distinct()
     val jobIds = getJobIdsByVersion(workflowRunId, allVersionParts)
-    for ((version, logContent) in versions) {
+    for ([version, logContent] in versions) {
         if (logContent.isNullOrBlank()) continue
         appendWarningTitle("Build failed: $version")
         val workspace = System.getenv("GITHUB_WORKSPACE") ?: ""
@@ -764,7 +775,7 @@ val failedMergeChecks = mutableListOf<String>()
 data class MergeState(val headSha: String, val mergeable: Boolean?)
 
 fun fetchMergeState(prNumber: String): MergeState {
-    val (status, body) = ghRepoGet("/pulls/$prNumber")
+    val [status, body] = ghRepoGet("/pulls/$prNumber")
     if (status.isHttpError) mergeCheckError("Error: could not fetch PR #$prNumber (HTTP $status)")
     val pr = body as? JsonObject ?: mergeCheckError("Error: unexpected response format for PR #$prNumber")
     val headSha = (pr.get("head") as? JsonObject)?.get("sha")?.takeIf { it.isJsonPrimitive }?.asString
@@ -801,7 +812,7 @@ fun getAllOpenPrs(): List<OpenPr> {
     val prs = mutableListOf<OpenPr>()
     var page = 1
     while (true) {
-        val (status, body) = ghRepoGet("/pulls?state=open&per_page=100&page=$page")
+        val [status, body] = ghRepoGet("/pulls?state=open&per_page=100&page=$page")
         status.requireSuccess("Error: could not fetch open PRs (HTTP $status), aborting", commentError = false)
         val array = body as? JsonArray
             ?: error("Error: unexpected response format for open PRs, aborting", commentError = false)
@@ -902,26 +913,31 @@ fun buildDetektCrashBody(logContent: String): String = buildString {
 }
 
 fun runDetektMode(prNumber: String) {
+    val artifactDir = Path(System.getenv("ARTIFACT_DIR") ?: "detekt-artifact")
+    val outcomeFile = artifactDir / "outcome.txt"
+    if (!outcomeFile.exists()) {
+        println("Detekt did not run, leaving comment and label as they are")
+        exitProcess(0)
+    }
+    val outcome = outcomeFile.readText().trim()
+
     detektComment.staleExisting(prNumber)
 
-    val artifactDir = Path(System.getenv("ARTIFACT_DIR") ?: "detekt-artifact")
     val sarifFile = artifactDir / "main.sarif"
 
     if (!sarifFile.exists()) {
-        val conclusion = System.getenv("WORKFLOW_CONCLUSION")
-            ?: error("WORKFLOW_CONCLUSION is not set")
-        if (conclusion != "success") {
+        if (outcome != "success") {
             val logFile = artifactDir / "detekt-run.log"
             val logContent = runCatching { logFile.takeIf { it.exists() }?.readText() }.getOrNull()
             if (!logContent.isNullOrBlank()) {
                 val body = buildDetektCrashBody(logContent)
                 detektComment.post(prNumber, body) { "Error: could not post workflow error as comment (HTTP $it)" }
-                println("Detekt workflow did not complete successfully; posted explanatory comment")
+                println("Detekt did not complete successfully; posted explanatory comment")
                 exitProcess(0)
             } else {
                 error(
-                    "Detekt workflow did not complete successfully AND detekt-run.log does not exist, is null or empty. " +
-                        "(conclusion: $conclusion). " +
+                    "Detekt did not complete successfully AND detekt-run.log does not exist, is null or empty. " +
+                        "(outcome: $outcome). " +
                         "Check the workflow run for details.",
                 )
             }
@@ -999,7 +1015,8 @@ fun runBuildMode(prNumber: String) {
         // while the run is red. Only the conclusion tells those two apart.
         val conclusion = System.getenv("WORKFLOW_CONCLUSION")?.takeIf { it.isNotEmpty() }
             ?: error("WORKFLOW_CONCLUSION not set")
-        if (conclusion != "success") {
+        val runId = System.getenv("WORKFLOW_RUN_ID") ?: error("WORKFLOW_RUN_ID not set")
+        if (conclusion != "success" && !onlyDetektFailed(runId)) {
             buildComment.post(prNumber, buildGenericFailureBody(conclusion)) {
                 "Error: could not post build failure comment (HTTP $it)"
             }
@@ -1121,7 +1138,7 @@ fun parseDependencySection(sectionLines: List<String>): ParsedDependencySection 
 // A 404 used to count as "not open", so a typo turned the status green. It is reported instead, but never as
 // "does not exist": an unreadable repository and a link pointing at an issue both answer 404 as well.
 fun getDependencyState(dep: Dependency): DependencyState {
-    val (status, body) = ghRequest("GET", "/repos/${dep.owner}/${dep.repoName}/pulls/${dep.pullNumber}")
+    val [status, body] = ghRequest("GET", "/repos/${dep.owner}/${dep.repoName}/pulls/${dep.pullNumber}")
     if (status == 404) {
         System.err.println("Warning: dependency ${dep.owner}/${dep.repoName}#${dep.pullNumber} could not be resolved")
         return DependencyState.UNRESOLVED
@@ -1161,7 +1178,7 @@ fun setDependencyStatus(headSha: String, openDependencies: List<Dependency>, pro
 // Throws DependencyCheckException when this PR could not be evaluated. Callers that iterate over many PRs
 // must use tryCheckPrDependencies instead.
 fun checkPrDependencies(issueNumber: String, trigger: DependencyTrigger? = null) {
-    val (status, body) = ghRepoGet("/pulls/$issueNumber")
+    val [status, body] = ghRepoGet("/pulls/$issueNumber")
     if (status.isHttpError) {
         dependencyError("Error: could not fetch PR #$issueNumber (HTTP $status)")
     }
@@ -1226,7 +1243,7 @@ fun fetchAllLabeledOpenPRs(): List<JsonObject> {
     val encoded = URLEncoder.encode(dependencyLabel, StandardCharsets.UTF_8).replace("+", "%20")
     var page = 1
     while (true) {
-        val (status, body) = ghRepoGet("/issues?labels=$encoded&state=open&per_page=100&page=$page")
+        val [status, body] = ghRepoGet("/issues?labels=$encoded&state=open&per_page=100&page=$page")
         if (status.isHttpError) {
             error("Error: could not fetch labeled PRs (HTTP $status)", commentError = false)
         }
@@ -1247,7 +1264,7 @@ fun fetchAllOpenPRs(): List<JsonObject> {
     val result = mutableListOf<JsonObject>()
     var page = 1
     while (true) {
-        val (status, body) = ghRepoGet("/issues?state=open&per_page=100&page=$page")
+        val [status, body] = ghRepoGet("/issues?state=open&per_page=100&page=$page")
         if (status.isHttpError) {
             error("Error: could not fetch open PRs (HTTP $status)", commentError = false)
         }
@@ -1405,7 +1422,9 @@ fun handleDependencyComment(
     // A close event matters only if the closed pull request is listed as a dependency. Removing the line
     // before the event runs is therefore intentionally silent.
     val matchingTrigger = trigger?.takeIf { closed ->
-        dependencies.any { it.owner == repoOwner && it.repoName == repoName && it.pullNumber == closed.pullNumber }
+        dependencies.any { [depOwner, depRepoName, depPullNumber] ->
+            depOwner == repoOwner && depRepoName == repoName && depPullNumber == closed.pullNumber
+        }
     }
 
     // Skips this pull request instead of ending the loop over all of them. Reading no comments must not count as
@@ -1515,7 +1534,7 @@ fun setKeywordLabelStatus(headSha: String, entry: KeywordLabel, keywordPresent: 
 }
 
 fun runKeywordLabelMode(prNumber: String) {
-    val (status, body) = ghRepoGet("/pulls/$prNumber")
+    val [status, body] = ghRepoGet("/pulls/$prNumber")
     if (status.isHttpError) error("Error: could not fetch PR #$prNumber (HTTP $status)")
     val pr = body as? JsonObject ?: error("Error: unexpected response format for PR #$prNumber")
     val prBody = pr.get("body")?.takeIf { !it.isJsonNull }?.asString ?: ""
@@ -1571,7 +1590,7 @@ fun runKeywordLabelMode(prNumber: String) {
 fun fetchAllPages(path: String, what: String): List<JsonObject> = buildList {
     var page = 1
     while (true) {
-        val (status, body) = ghRepoGet("$path?per_page=100&page=$page")
+        val [status, body] = ghRepoGet("$path?per_page=100&page=$page")
         status.requireSuccess("Error: could not fetch $what (HTTP $status)", commentError = false)
         val array = body as? JsonArray ?: error("Error: unexpected response format for $what", commentError = false)
         array.mapNotNullTo(this) { it as? JsonObject }
@@ -1615,7 +1634,7 @@ fun fetchApprovals(prNumber: String): List<Approval> {
 
 fun canApprove(login: String): Boolean {
     val encoded = URLEncoder.encode(login, StandardCharsets.UTF_8)
-    val (status, body) = ghRepoGet("/collaborators/$encoded/permission")
+    val [status, body] = ghRepoGet("/collaborators/$encoded/permission")
     // An account the API cannot resolve counts as one without rights.
     if (status == 404) return false
     status.requireSuccess("Error: could not fetch the permission of $login (HTTP $status)", commentError = false)
@@ -1625,7 +1644,7 @@ fun canApprove(login: String): Boolean {
 
 // Null when the pull request may get the label, otherwise why it may not.
 fun fetchLabelBlocker(prNumber: String): String? {
-    val (status, body) = ghRepoGet("/pulls/$prNumber")
+    val [status, body] = ghRepoGet("/pulls/$prNumber")
     status.requireSuccess("Error: could not fetch PR #$prNumber (HTTP $status)", commentError = false)
     val pr = body as? JsonObject ?: error("Error: unexpected response format for PR #$prNumber", commentError = false)
     val state = pr.get("state")?.takeIf { it.isJsonPrimitive }?.asString
@@ -1669,7 +1688,7 @@ fun runPartiallyApprovedMode(prNumber: String) {
 
     // Not setLabel, which only warns: the label is all this mode does.
     val payload = mapOf("labels" to listOf(partiallyApprovedLabel))
-    val (status, _) = ghRequest("POST", "/repos/$repo/issues/$prNumber/labels", payload)
+    val [status, _] = ghRequest("POST", "/repos/$repo/issues/$prNumber/labels", payload)
     status.requireSuccess("Error: could not add $partiallyApprovedLabel label (HTTP $status)", commentError = false)
     println("PR #$prNumber: labeled ${if (removedByBot) "again after a removal by a bot" else "after an approval"}")
 }
